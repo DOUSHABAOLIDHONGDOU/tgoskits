@@ -18,6 +18,21 @@ pub const STANDARD_MTU: usize = 1500;
 pub const TCP_RX_BUF_LEN: usize = 256 * 1024;
 pub const TCP_TX_BUF_LEN: usize = 256 * 1024;
 pub const UDP_RX_BUF_LEN: usize = 64 * 1024;
+/// Minimum effective `SO_RCVBUF` value on UDP sockets, matching Linux
+/// `SOCK_MIN_RCVBUF` (`2048 + 256` bytes).
+pub const UDP_RX_BUF_MIN: usize = 2304;
+/// Maximum user-requested `SO_RCVBUF` value clamped before Linux-style
+/// doubling (4 MiB request -> 8 MiB effective cap), bounding per-socket heap
+/// usage while accommodating bursty ROS 2 / DDS workloads.
+pub const UDP_RX_BUF_MAX_REQUEST: usize = 4 * 1024 * 1024;
+/// Fixed per-datagram bookkeeping overhead accounted against `SO_RCVBUF` for
+/// queued metadata, ring slot, and allocator overhead, so tiny or zero-length
+/// datagrams cannot bypass per-socket memory limits.
+pub const UDP_RX_PACKET_OVERHEAD: usize = 256;
+/// Staging metadata slots in smoltcp's per-socket UDP RX ring. Because
+/// `Service::poll` drains staged datagrams after each `poll_ingress_single`,
+/// only minimal staging capacity is needed.
+pub const UDP_RX_STAGING_PACKETS: usize = 4;
 pub const UDP_TX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_RX_BUF_LEN: usize = 64 * 1024;
 pub const RAW_TX_BUF_LEN: usize = 64 * 1024;

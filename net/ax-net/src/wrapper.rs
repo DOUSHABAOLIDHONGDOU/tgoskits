@@ -23,17 +23,17 @@
 //! scoped to direct socket access and avoid waking tasks or acquiring the outer
 //! service lock while it is held.
 
-use alloc::{vec, vec::Vec};
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use ax_sync::Mutex;
 use hashbrown::HashMap;
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
-    socket::AnySocket,
+    socket::{AnySocket, udp},
     wire::IpAddress,
 };
 
-use crate::{NetError, NetResult, addr::listen_addrs_conflict};
+use crate::{NetError, NetResult, addr::listen_addrs_conflict, udp::UdpRxQueue};
 
 /// One UDP bind ownership record. Overlapping UDP binds may share a port when
 /// both owners request SO_REUSEADDR, or join an exact SO_REUSEPORT group.
@@ -46,12 +46,19 @@ struct UdpBoundEntry {
     handle: SocketHandle,
 }
 
+struct UdpRxEntry {
+    handle: SocketHandle,
+    queue: Arc<UdpRxQueue>,
+}
+
 /// Global socket container plus protocol-specific side tables.
 pub(crate) struct SocketSetWrapper<'a> {
     /// The shared smoltcp socket set.
     pub inner: Mutex<SocketSet<'a>>,
     /// UDP bind ownership tracked with Linux-style wildcard/reuseport conflicts.
     udp_binds: Mutex<HashMap<u16, Vec<UdpBoundEntry>>>,
+    /// Per-socket UDP receive queues drained after each smoltcp ingress packet.
+    udp_rx: Mutex<Vec<UdpRxEntry>>,
 }
 
 impl<'a> SocketSetWrapper<'a> {
@@ -60,6 +67,7 @@ impl<'a> SocketSetWrapper<'a> {
         Self {
             inner: Mutex::new(SocketSet::new(vec![])),
             udp_binds: Mutex::new(HashMap::new()),
+            udp_rx: Mutex::new(Vec::new()),
         }
     }
 
@@ -68,6 +76,30 @@ impl<'a> SocketSetWrapper<'a> {
         let handle = self.inner.lock().add(socket);
         debug!("socket {}: created", handle);
         handle
+    }
+
+    /// Adds a smoltcp UDP socket together with its byte-budgeted receive queue.
+    pub fn add_udp(&self, socket: udp::Socket<'a>, queue: Arc<UdpRxQueue>) -> SocketHandle {
+        let mut set = self.inner.lock();
+        let handle = set.add(socket);
+        self.udp_rx.lock().push(UdpRxEntry { handle, queue });
+        debug!("socket {}: created", handle);
+        handle
+    }
+
+    /// Drains any staged UDP datagrams from smoltcp into per-socket queues.
+    ///
+    /// Callers must already hold `self.inner` and pass the locked `SocketSet`.
+    pub fn drain_udp_rx(&self, sockets: &mut SocketSet<'_>) -> bool {
+        let entries = self.udp_rx.lock();
+        let mut accepted_any = false;
+        for entry in entries.iter() {
+            let socket = sockets.get_mut::<udp::Socket>(entry.handle);
+            if socket.can_recv() {
+                accepted_any |= entry.queue.drain_from_smol(socket, true);
+            }
+        }
+        accepted_any
     }
 
     /// Runs a closure with mutable access to one smoltcp socket.
@@ -135,7 +167,11 @@ impl<'a> SocketSetWrapper<'a> {
     /// Removes a socket and all wrapper-maintained side-table state.
     pub fn remove(&self, handle: SocketHandle) {
         self.udp_unbind(handle);
-        self.inner.lock().remove(handle);
+        {
+            let mut set = self.inner.lock();
+            self.udp_rx.lock().retain(|entry| entry.handle != handle);
+            set.remove(handle);
+        }
         debug!("socket {}: destroyed", handle);
     }
 }

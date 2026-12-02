@@ -66,7 +66,7 @@ use core::{
 use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos, wall_time_nanos};
 use ax_sync::RawSpinRwLock;
 use smoltcp::{
-    iface::{Interface, PollResult, SocketSet},
+    iface::{Interface, PollIngressSingleResult, PollResult, SocketSet},
     phy::ChecksumCapabilities,
     time::{Duration as SmolDuration, Instant},
     wire::{
@@ -87,6 +87,7 @@ use crate::{
     device::{ArpEntry, Device, TunShared, create_tap, create_tun, tap_mac},
     dhcp_server::{DhcpServer, parse_dhcp_packet},
     router::{NetDevStats, RouteDecision, Router, Rule, SharedRouteTable},
+    wrapper::SocketSetWrapper,
 };
 
 /// `IFNAMSIZ`, including the terminating NUL.
@@ -1031,7 +1032,8 @@ impl Service {
         self.dhcp.iter().any(|state| state.address.is_some())
     }
 
-    pub fn poll(&mut self, sockets: &mut SocketSet) -> bool {
+    pub fn poll(&mut self, sockets: &SocketSetWrapper) -> bool {
+        let mut sockets_guard = sockets.inner.lock();
         let timestamp = now();
         let mut dhcp_events = core::mem::take(&mut self.dhcp_events);
         let mut dhcp_server_replies = core::mem::take(&mut self.dhcp_server_replies);
@@ -1042,20 +1044,21 @@ impl Service {
         {
             let dhcp = &mut self.dhcp;
             let dhcp_server = &mut self.dhcp_server;
-            router_rx_pending = self
-                .router
-                .poll(timestamp, sockets, |interface_id, packet| {
-                    for state in dhcp.iter_mut() {
-                        if let Some(event) = state.process_packet(interface_id, packet, timestamp) {
-                            dhcp_events.push(event);
+            router_rx_pending =
+                self.router
+                    .poll(timestamp, &mut sockets_guard, |interface_id, packet| {
+                        for state in dhcp.iter_mut() {
+                            if let Some(event) = state.process_packet(interface_id, packet, timestamp)
+                            {
+                                dhcp_events.push(event);
+                            }
                         }
-                    }
-                    if let Some(server) = dhcp_server.as_mut()
-                        && let Some(reply) = server.process_packet(interface_id, packet)
-                    {
-                        dhcp_server_replies.push((server.dev, reply));
-                    }
-                });
+                        if let Some(server) = dhcp_server.as_mut()
+                            && let Some(reply) = server.process_packet(interface_id, packet)
+                        {
+                            dhcp_server_replies.push((server.dev, reply));
+                        }
+                    });
         }
         for event in dhcp_events.drain(..) {
             self.handle_dhcp_event(event);
@@ -1072,14 +1075,19 @@ impl Service {
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
         self.dhcp_server_replies = dhcp_server_replies;
-        let socket_state_changed =
-            self.iface.poll(timestamp, &mut self.router, sockets) == PollResult::SocketStateChanged;
+        let socket_state_changed = poll_interface(
+            &mut self.iface,
+            timestamp,
+            &mut self.router,
+            &mut sockets_guard,
+            |set| sockets.drain_udp_rx(set),
+        ) == PollResult::SocketStateChanged;
         let dhcp_poll_next = self.poll_dhcp(timestamp);
 
         // Reap orphaned TCP sockets using the SocketSet already held by poll_until_idle().
-        crate::orphan::reap_orphans(timestamp, sockets);
+        crate::orphan::reap_orphans(timestamp, &mut sockets_guard);
 
-        self.router.dispatch(timestamp, sockets)
+        self.router.dispatch(timestamp, &mut sockets_guard)
             || dhcp_poll_next
             || dhcp_server_sent
             || socket_state_changed
@@ -1270,6 +1278,41 @@ enum DhcpEvent {
         ifname: String,
         metric: u32,
     },
+}
+
+fn poll_interface(
+    iface: &mut Interface,
+    timestamp: Instant,
+    device: &mut Router,
+    sockets: &mut SocketSet<'_>,
+    mut after_ingress: impl FnMut(&mut SocketSet<'_>) -> bool,
+) -> PollResult {
+    let mut res = PollResult::None;
+    iface.poll_maintenance(timestamp);
+
+    loop {
+        match iface.poll_ingress_single(timestamp, device, sockets) {
+            PollIngressSingleResult::None => break,
+            PollIngressSingleResult::PacketProcessed => {}
+            PollIngressSingleResult::SocketStateChanged => {
+                res = PollResult::SocketStateChanged;
+            }
+        }
+        if after_ingress(sockets) {
+            res = PollResult::SocketStateChanged;
+        }
+    }
+
+    loop {
+        match iface.poll_egress(timestamp, device, sockets) {
+            PollResult::None => break,
+            PollResult::SocketStateChanged => {
+                res = PollResult::SocketStateChanged;
+            }
+        }
+    }
+
+    res
 }
 
 fn dhcp_transaction_id(mac: EthernetAddress) -> u32 {

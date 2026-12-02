@@ -24,7 +24,7 @@
 //! UDP send/recv operations request the unique protocol executor after socket
 //! state changes. They do not run the interface poll loop directly.
 
-use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicU8, Ordering},
@@ -48,8 +48,11 @@ use crate::{
     SOCKET_SET, SendFlags, SendOptions, Shutdown, SocketAddrEx, SocketDeferPollWake, SocketOps,
     addr::allocate_ephemeral_port,
     config::{DeviceBinding, InterfaceId},
-    consts::{UDP_RX_BUF_LEN, UDP_TX_BUF_LEN},
-    flush_egress,
+    consts::{
+        UDP_RX_BUF_LEN, UDP_RX_BUF_MAX_REQUEST, UDP_RX_BUF_MIN, UDP_RX_PACKET_OVERHEAD,
+        UDP_RX_STAGING_PACKETS, UDP_TX_BUF_LEN,
+    },
+    defer_poll_wake, flush_egress,
     general::GeneralOptions,
     get_control, interface_by_id,
     ip_tos::{EgressIpTosKey, clear_egress_ip_tos, set_egress_ip_tos},
@@ -59,11 +62,155 @@ use crate::{
     },
     request_poll,
     rx_meta::{ReceivedTrafficClass, received_traffic_class},
+    wrapper::SocketSetWrapper,
 };
 
 const RCV_SHUTDOWN: u8 = 1;
 const SEND_SHUTDOWN: u8 = 2;
 const SHUTDOWN_MASK: u8 = RCV_SHUTDOWN | SEND_SHUTDOWN;
+const UDP_RX_DEQUE_SHRINK_THRESHOLD: usize = 64;
+
+struct QueuedDatagram {
+    payload: Vec<u8>,
+    meta: UdpMetadata,
+    accounted_bytes: usize,
+}
+
+const _: () = assert!(UDP_RX_PACKET_OVERHEAD >= core::mem::size_of::<QueuedDatagram>());
+
+struct UdpRxQueueInner {
+    packets: VecDeque<QueuedDatagram>,
+    used_bytes: usize,
+    effective_rcvbuf: usize,
+}
+
+/// Per-socket byte-budgeted UDP receive queue.
+///
+/// Incoming datagrams are drained out of smoltcp's single-packet staging ring
+/// after each `poll_ingress_single` and accounted against this socket's
+/// `SO_RCVBUF` budget (`effective_rcvbuf`). Shrinking the limit updates only
+/// `effective_rcvbuf` without disturbing already-queued datagrams; new
+/// arrivals are dropped until userspace drains queued bytes below the new
+/// budget.
+pub(crate) struct UdpRxQueue {
+    inner: Mutex<UdpRxQueueInner>,
+    poll_state: Arc<PollSet>,
+    readiness_version: ReadinessVersion,
+}
+
+impl UdpRxQueue {
+    pub(crate) fn new(poll_state: Arc<PollSet>, readiness_version: ReadinessVersion) -> Self {
+        Self {
+            inner: Mutex::new(UdpRxQueueInner {
+                packets: VecDeque::new(),
+                used_bytes: 0,
+                effective_rcvbuf: UDP_RX_BUF_LEN,
+            }),
+            poll_state,
+            readiness_version,
+        }
+    }
+
+    /// Normalizes a user-requested `SO_RCVBUF` value following Linux's
+    /// `__sock_set_rcvbuf` rule: clamp to `UDP_RX_BUF_MAX_REQUEST`, double to
+    /// account for per-packet bookkeeping overhead, and enforce
+    /// `UDP_RX_BUF_MIN`.
+    pub(crate) fn normalize_rcvbuf(requested: usize) -> usize {
+        requested
+            .min(UDP_RX_BUF_MAX_REQUEST)
+            .saturating_mul(2)
+            .max(UDP_RX_BUF_MIN)
+    }
+
+    pub(crate) fn effective_rcvbuf(&self) -> usize {
+        self.inner.lock().effective_rcvbuf
+    }
+
+    pub(crate) fn set_rcvbuf(&self, requested: usize) {
+        let effective = Self::normalize_rcvbuf(requested);
+        let mut inner = self.inner.lock();
+        inner.effective_rcvbuf = effective;
+        if inner.packets.is_empty() && inner.packets.capacity() > UDP_RX_DEQUE_SHRINK_THRESHOLD {
+            inner.packets.shrink_to(UDP_RX_DEQUE_SHRINK_THRESHOLD);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.lock().packets.is_empty()
+    }
+
+    #[cfg(test)]
+    fn used_bytes(&self) -> usize {
+        self.inner.lock().used_bytes
+    }
+
+    pub(crate) fn enqueue(&self, payload: &[u8], meta: UdpMetadata) -> bool {
+        let estimated_cost = payload.len().saturating_add(UDP_RX_PACKET_OVERHEAD);
+        let mut inner = self.inner.lock();
+        // Match Linux `__udp_enqueue_schedule_skb`: enforce `used + cost <= limit`
+        // whenever data is already queued, while allowing one datagram to make
+        // progress on an empty receive queue.
+        if inner.used_bytes > 0
+            && inner.used_bytes.saturating_add(estimated_cost) > inner.effective_rcvbuf
+        {
+            return false;
+        }
+
+        let mut data = Vec::new();
+        if data.try_reserve_exact(payload.len()).is_err() {
+            return false;
+        }
+        data.extend_from_slice(payload);
+
+        let accounted_bytes = data.capacity().saturating_add(UDP_RX_PACKET_OVERHEAD);
+        if inner.used_bytes > 0
+            && inner.used_bytes.saturating_add(accounted_bytes) > inner.effective_rcvbuf
+        {
+            return false;
+        }
+        if inner.packets.try_reserve(1).is_err() {
+            return false;
+        }
+
+        inner.used_bytes = inner.used_bytes.saturating_add(accounted_bytes);
+        inner.packets.push_back(QueuedDatagram {
+            payload: data,
+            meta,
+            accounted_bytes,
+        });
+        true
+    }
+
+    pub(crate) fn drain_from_smol(&self, socket: &mut smol::Socket, notify: bool) -> bool {
+        let mut accepted_any = false;
+        while let Ok((payload, meta)) = socket.recv() {
+            if self.enqueue(payload, meta) {
+                accepted_any = true;
+            }
+        }
+        if accepted_any && notify {
+            self.readiness_version.publish();
+            defer_poll_wake(self.poll_state.clone(), IoEvents::IN);
+        }
+        accepted_any
+    }
+
+    fn pop_front(&self) -> Option<QueuedDatagram> {
+        let mut inner = self.inner.lock();
+        let datagram = inner.packets.pop_front()?;
+        inner.used_bytes = inner.used_bytes.saturating_sub(datagram.accounted_bytes);
+        if inner.packets.is_empty() && inner.packets.capacity() > UDP_RX_DEQUE_SHRINK_THRESHOLD {
+            inner.packets.shrink_to(UDP_RX_DEQUE_SHRINK_THRESHOLD);
+        }
+        Some(datagram)
+    }
+
+    fn peek_with<R>(&self, f: impl FnOnce(&[u8], UdpMetadata) -> R) -> Option<R> {
+        let inner = self.inner.lock();
+        let front = inner.packets.front()?;
+        Some(f(&front.payload, front.meta))
+    }
+}
 
 /// Buffered state for MSG_MORE corking: captures the target endpoint
 /// and source address at the first MSG_MORE call so the merged datagram
@@ -83,8 +230,12 @@ struct Ipv4MulticastState {
 
 /// A UDP socket that provides POSIX-like APIs.
 pub struct UdpSocket {
-    /// Handle into the global smoltcp socket set.
+    /// Handle into the backing smoltcp socket set.
     handle: SocketHandle,
+    #[cfg(test)]
+    /// Optional isolated socket set used by parallel host tests so unrelated
+    /// tests never contend on the global `SOCKET_SET`.
+    test_sockets: Option<Arc<SocketSetWrapper<'static>>>,
     /// Serializes the multi-step public bind transaction.
     bind_lock: Mutex<()>,
     /// Bound local endpoint as exposed by POSIX socket calls.
@@ -100,6 +251,8 @@ pub struct UdpSocket {
     poll_state: Arc<PollSet>,
     /// Generation published for each socket readiness wake.
     readiness_version: ReadinessVersion,
+    /// Per-socket byte-budgeted receive queue enforcing `SO_RCVBUF`.
+    rx_queue: Arc<UdpRxQueue>,
     /// Egress IP_TOS policies registered for recently used UDP destinations.
     tos_keys: RawSpinLock<Vec<EgressIpTosKey>>,
     /// MSG_MORE corking state: captures endpoint at first MSG_MORE
@@ -118,23 +271,78 @@ pub struct UdpSocket {
 impl UdpSocket {
     /// Creates a new UDP socket.
     pub fn new() -> Self {
-        Self {
-            handle: SOCKET_SET.add(smol::Socket::new(
-                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_RX_BUF_LEN]),
+        Self::new_with_set(
+            &SOCKET_SET,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_in(sockets: Arc<SocketSetWrapper<'static>>) -> Self {
+        let set_ref = sockets.clone();
+        Self::new_with_set(&set_ref, Some(sockets))
+    }
+
+    fn new_with_set(
+        sockets: &SocketSetWrapper<'static>,
+        #[cfg(test)] test_sockets: Option<Arc<SocketSetWrapper<'static>>>,
+    ) -> Self {
+        let poll_state = Arc::new(PollSet::new());
+        let readiness_version = ReadinessVersion::new();
+        let rx_queue = Arc::new(UdpRxQueue::new(
+            poll_state.clone(),
+            readiness_version.clone(),
+        ));
+        let handle = sockets.add_udp(
+            smol::Socket::new(
+                smol::PacketBuffer::new(
+                    vec![PacketMetadata::EMPTY; UDP_RX_STAGING_PACKETS],
+                    vec![0; UDP_RX_BUF_LEN],
+                ),
                 smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 256], vec![0; UDP_TX_BUF_LEN]),
-            )),
+            ),
+            rx_queue.clone(),
+        );
+        Self {
+            handle,
+            #[cfg(test)]
+            test_sockets,
             bind_lock: Mutex::new(()),
             local_addr: Mutex::new(None),
             peer_addr: Mutex::new(None),
             shutdown_state: AtomicU8::new(0),
 
             general: GeneralOptions::new(2, 2, 17), // SOCK_DGRAM
-            poll_state: Arc::new(PollSet::new()),
-            readiness_version: ReadinessVersion::new(),
+            poll_state,
+            readiness_version,
+            rx_queue,
             tos_keys: RawSpinLock::new(Vec::new()),
             cork: Mutex::new(None),
             multicast: Mutex::new(Ipv4MulticastState::default()),
         }
+    }
+
+    fn socket_set(&self) -> &SocketSetWrapper<'static> {
+        #[cfg(test)]
+        if let Some(ref sockets) = self.test_sockets {
+            return sockets;
+        }
+        &SOCKET_SET
+    }
+
+    fn drain_staged_from_smol(&self) {
+        self.with_smol_socket(|socket| {
+            if socket.can_recv() {
+                self.rx_queue.drain_from_smol(socket, false);
+            }
+        });
+    }
+
+    fn set_receive_buffer(&self, requested: usize) {
+        // Admit any packet already staged in smoltcp before the limit change.
+        self.drain_staged_from_smol();
+        self.rx_queue.set_rcvbuf(requested);
     }
 
     /// Returns the latest readiness wake generation for edge-triggered pollers.
@@ -155,7 +363,8 @@ impl UdpSocket {
 
     /// Borrows the underlying smoltcp UDP socket by handle.
     fn with_smol_socket<R>(&self, f: impl FnOnce(&mut smol::Socket) -> R) -> R {
-        SOCKET_SET.with_socket_mut::<smol::Socket, _, _>(self.handle, f)
+        self.socket_set()
+            .with_socket_mut::<smol::Socket, _, _>(self.handle, f)
     }
 
     /// Returns the connected peer and cached source address.
@@ -352,7 +561,7 @@ impl Configurable for UdpSocket {
                 **size = UDP_TX_BUF_LEN;
             }
             O::ReceiveBuffer(size) => {
-                **size = UDP_RX_BUF_LEN;
+                **size = self.rx_queue.effective_rcvbuf();
             }
             O::Ipv4MulticastInterface(interface) => {
                 **interface = self.multicast.lock().output;
@@ -374,6 +583,11 @@ impl Configurable for UdpSocket {
         if let O::IpTos(tos) = option {
             self.general.set_ip_tos(*tos);
             self.sync_tracked_egress_ip_tos();
+            return Ok(true);
+        }
+
+        if let O::ReceiveBuffer(size) = option {
+            self.set_receive_buffer(*size);
             return Ok(true);
         }
 
@@ -435,7 +649,7 @@ impl SocketOps for UdpSocket {
                 smol::BindError::Unaddressable => NetError::ConnectionRefused,
             })
         })?;
-        if let Err(err) = SOCKET_SET.udp_bind(
+        if let Err(err) = self.socket_set().udp_bind(
             self.handle,
             local_endpoint.addr,
             local_endpoint.port,
@@ -662,8 +876,76 @@ impl SocketOps for UdpSocket {
         };
 
         request_poll();
-        self.with_smol_socket(|socket| {
-            if !socket.can_recv() {
+        if self.rx_queue.is_empty() {
+            self.drain_staged_from_smol();
+        }
+        let mut deliver = |src: &[u8],
+                           meta: UdpMetadata,
+                           expected_remote: &mut ExpectedRemote<'_>|
+         -> NetResult<usize> {
+            match expected_remote {
+                ExpectedRemote::Any(remote_addr) => {
+                    **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
+                }
+                ExpectedRemote::AnyDiscard => {
+                    // recv() with no addr buffer and no peer — accept from any
+                }
+                ExpectedRemote::Expecting(expected) => {
+                    if (!expected.addr.is_unspecified() && expected.addr != meta.endpoint.addr)
+                        || (expected.port != 0 && expected.port != meta.endpoint.port)
+                    {
+                        return Err(NetError::WouldBlock);
+                    }
+                }
+            }
+            if let Some(no_source) = options.no_source.as_deref_mut() {
+                *no_source = false;
+            }
+
+            let read = dst.write(src)?;
+            if read < src.len() {
+                warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
+                if let Some(ref mut truncated) = options.truncated {
+                    **truncated = true;
+                }
+            }
+
+            if let Some(cmsg) = options.cmsg.as_deref_mut()
+                && let Some(traffic_class) = received_traffic_class(meta.meta)
+            {
+                match traffic_class {
+                    ReceivedTrafficClass::Ipv4(tos) if self.general.recv_traffic_class() => {
+                        cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
+                    }
+                    ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
+                        cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
+                    }
+                    ReceivedTrafficClass::Ipv6(tclass) if self.general.recv_traffic_class() => {
+                        cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
+                    }
+                    _ => {}
+                }
+            }
+
+            Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
+                src.len()
+            } else {
+                read
+            })
+        };
+
+        let received = if options.flags.contains(RecvFlags::PEEK) {
+            self.rx_queue
+                .peek_with(|src, meta| deliver(src, meta, &mut expected_remote))
+        } else {
+            self.rx_queue
+                .pop_front()
+                .map(|datagram| deliver(&datagram.payload, datagram.meta, &mut expected_remote))
+        };
+
+        match received {
+            Some(result) => result,
+            None => {
                 // Linux dequeues datagrams before considering SHUT_RD. Its
                 // empty-queue EOF path is reached only by blocking receives;
                 // MSG_DONTWAIT and O_NONBLOCK still report EAGAIN.
@@ -678,76 +960,8 @@ impl SocketOps for UdpSocket {
                 } else {
                     Err(NetError::WouldBlock)
                 }
-            } else {
-                let result = if options.flags.contains(RecvFlags::PEEK) {
-                    socket.peek().map(|(data, meta)| (data, *meta))
-                } else {
-                    socket.recv()
-                };
-                match result {
-                    Ok((src, meta)) => {
-                        match &mut expected_remote {
-                            ExpectedRemote::Any(remote_addr) => {
-                                **remote_addr = SocketAddrEx::Ip(meta.endpoint.into());
-                            }
-                            ExpectedRemote::AnyDiscard => {
-                                // recv() with no addr buffer and no peer — accept from any
-                            }
-                            ExpectedRemote::Expecting(expected) => {
-                                if (!expected.addr.is_unspecified()
-                                    && expected.addr != meta.endpoint.addr)
-                                    || (expected.port != 0 && expected.port != meta.endpoint.port)
-                                {
-                                    return Err(NetError::WouldBlock);
-                                }
-                            }
-                        }
-                        if let Some(no_source) = options.no_source.as_deref_mut() {
-                            *no_source = false;
-                        }
-
-                        let read = dst.write(src)?;
-                        if read < src.len() {
-                            warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
-                            if let Some(ref mut truncated) = options.truncated {
-                                **truncated = true;
-                            }
-                        }
-
-                        if let Some(cmsg) = options.cmsg.as_deref_mut()
-                            && let Some(traffic_class) = received_traffic_class(meta.meta)
-                        {
-                            match traffic_class {
-                                ReceivedTrafficClass::Ipv4(tos)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
-                                }
-                                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
-                                    cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
-                                }
-                                ReceivedTrafficClass::Ipv6(tclass)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        Ok(if options.flags.contains(RecvFlags::TRUNCATE) {
-                            src.len()
-                        } else {
-                            read
-                        })
-                    }
-                    Err(smol::RecvError::Exhausted) => Err(NetError::WouldBlock),
-                    Err(smol::RecvError::Truncated) => {
-                        unreachable!("UDP socket recv never returns Err(Truncated)")
-                    }
-                }
             }
-        })
+        }
     }
 
     fn local_addr(&self) -> NetResult<SocketAddrEx> {
@@ -811,10 +1025,17 @@ impl Pollable for UdpSocket {
         request_poll();
         let shutdown = self.shutdown_state.load(Ordering::Acquire);
         let mut events = IoEvents::empty();
-        self.with_smol_socket(|socket| {
-            events.set(IoEvents::IN, socket.can_recv() || shutdown & RCV_SHUTDOWN != 0);
-            events.set(IoEvents::OUT, socket.can_send() || shutdown & SEND_SHUTDOWN != 0);
+        let can_send = self.with_smol_socket(|socket| {
+            if socket.can_recv() {
+                self.rx_queue.drain_from_smol(socket, false);
+            }
+            socket.can_send()
         });
+        events.set(
+            IoEvents::IN,
+            !self.rx_queue.is_empty() || shutdown & RCV_SHUTDOWN != 0,
+        );
+        events.set(IoEvents::OUT, can_send || shutdown & SEND_SHUTDOWN != 0);
         events.set(IoEvents::RDHUP, shutdown & RCV_SHUTDOWN != 0);
         events.set(IoEvents::HUP, shutdown == SHUTDOWN_MASK);
         events
@@ -837,22 +1058,15 @@ impl Pollable for UdpSocket {
 
 impl UdpSocket {
     fn arm_poll_sources(&self, events: IoEvents) {
-        self.with_smol_socket(|socket| {
-            if events.contains(IoEvents::IN) {
-                socket.register_recv_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
-                    self.poll_state.clone(),
-                    IoEvents::IN,
-                    self.readiness_version.clone(),
-                ))));
-            }
-            if events.contains(IoEvents::OUT) {
+        if events.contains(IoEvents::OUT) {
+            self.with_smol_socket(|socket| {
                 socket.register_send_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
                     self.poll_state.clone(),
                     IoEvents::OUT,
                     self.readiness_version.clone(),
                 ))));
-            }
-        });
+            });
+        }
         if events.intersects(IoEvents::IN | IoEvents::OUT) {
             self.general
                 .register_waker(&Waker::from(Arc::new(SocketDeferPollWake::new(
@@ -880,7 +1094,7 @@ impl Drop for UdpSocket {
         self.with_smol_socket(|socket| socket.close());
         self.leave_ipv4_memberships();
         self.clear_tracked_egress_ip_tos();
-        SOCKET_SET.remove(self.handle);
+        self.socket_set().remove(self.handle);
     }
 }
 
@@ -898,4 +1112,515 @@ fn max_payload_len(remote: IpAddress) -> usize {
         IpAddress::Ipv6(_) => u16::MAX as usize - 8,
     };
     protocol_limit.min(UDP_TX_BUF_LEN)
+}
+
+#[cfg(all(test, feature = "host-test"))]
+mod tests {
+    use alloc::{collections::VecDeque, vec, vec::Vec};
+
+    use ax_sync::{RawSpinLock, RawSpinRwLock};
+    use smoltcp::{
+        iface::{Config, Interface, SocketHandle, SocketSet},
+        time::Instant,
+        wire::{HardwareAddress, IpEndpoint, Ipv4Address, Ipv4Cidr},
+    };
+
+    use super::*;
+    use crate::{
+        device::{
+            EthernetDevice, EthernetFramePort, NetDeviceError, NetDeviceResult,
+            ProtocolEthernetFrame,
+        },
+        router::{RouteTable, Router},
+        service::{NetControl, Service},
+    };
+
+    #[derive(Default)]
+    struct Wire {
+        frames: VecDeque<ProtocolEthernetFrame>,
+    }
+
+    struct Port {
+        mac: [u8; 6],
+        rx: Arc<RawSpinLock<Wire>>,
+        tx: Arc<RawSpinLock<Wire>>,
+    }
+
+    impl EthernetFramePort for Port {
+        fn device_name(&self) -> &str {
+            "udp-rcvbuf-test"
+        }
+
+        fn mac_address(&self) -> [u8; 6] {
+            self.mac
+        }
+
+        fn transmit(&mut self, frame: &ProtocolEthernetFrame) -> NetDeviceResult {
+            self.tx.lock_irqsave().frames.push_back(frame.clone());
+            Ok(())
+        }
+
+        fn receive(&mut self) -> NetDeviceResult<ProtocolEthernetFrame> {
+            self.rx
+                .lock_irqsave()
+                .frames
+                .pop_front()
+                .ok_or(NetDeviceError::Again)
+        }
+    }
+
+    struct MemoryNicPair {
+        sender_router: Router,
+        sender_iface: Interface,
+        sender_sockets: SocketSet<'static>,
+        sender_handle: SocketHandle,
+        sender_ip: Ipv4Address,
+        sender_port: u16,
+        receiver_service: Service,
+        receiver_sockets: Arc<SocketSetWrapper<'static>>,
+        receiver_ip: IpAddress,
+        tick: i64,
+    }
+
+    impl MemoryNicPair {
+        fn new(subnet: u8, sender_port: u16) -> Self {
+            let to_rx = Arc::new(RawSpinLock::new(Wire::default()));
+            let to_tx = Arc::new(RawSpinLock::new(Wire::default()));
+
+            let sender_ip = Ipv4Address::new(10, 0, subnet, 2);
+            let receiver_ipv4 = Ipv4Address::new(10, 0, subnet, 3);
+            let id = InterfaceId::new(2);
+
+            let sender_cidr = Ipv4Cidr::new(sender_ip, 24);
+            let sender_port_dev = Port {
+                mac: [2, 0, 0, subnet, 0, 2],
+                rx: Arc::clone(&to_tx),
+                tx: Arc::clone(&to_rx),
+            };
+            let mut sender_router = Router::new(Arc::new(RawSpinRwLock::new(RouteTable::new())));
+            let sender_dev = sender_router.add_device(
+                id,
+                Box::new(EthernetDevice::new(
+                    id,
+                    "udp-tx".into(),
+                    Box::new(sender_port_dev),
+                    Some(sender_cidr),
+                )),
+            );
+            sender_router.set_ipv4_config(sender_dev, id, 0, Some(sender_cidr), None);
+            let mut sender_iface = Interface::new(
+                Config::new(HardwareAddress::Ip),
+                &mut sender_router,
+                Instant::ZERO,
+            );
+            sender_iface.update_ip_addrs(|addrs| addrs.push(sender_cidr.into()).unwrap());
+            let mut sender_sockets = SocketSet::new(vec![]);
+            let mut tx_sock = smol::Socket::new(
+                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 8], vec![0; 4096]),
+                smol::PacketBuffer::new(vec![PacketMetadata::EMPTY; 32], vec![0; UDP_TX_BUF_LEN]),
+            );
+            tx_sock.bind(sender_port).unwrap();
+            let sender_handle = sender_sockets.add(tx_sock);
+
+            let receiver_cidr = Ipv4Cidr::new(receiver_ipv4, 24);
+            let receiver_port_dev = Port {
+                mac: [2, 0, 0, subnet, 0, 3],
+                rx: to_rx,
+                tx: to_tx,
+            };
+            let routes = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+            let mut receiver_router = Router::new(routes.clone());
+            let receiver_dev = receiver_router.add_device(
+                id,
+                Box::new(EthernetDevice::new(
+                    id,
+                    "udp-rx".into(),
+                    Box::new(receiver_port_dev),
+                    Some(receiver_cidr),
+                )),
+            );
+            receiver_router.set_ipv4_config(receiver_dev, id, 0, Some(receiver_cidr), None);
+            let control = Arc::new(NetControl::new(Vec::new(), routes, Vec::new()));
+            let mut receiver_service = Service::new(receiver_router, control);
+            receiver_service
+                .iface
+                .update_ip_addrs(|addrs| addrs.push(receiver_cidr.into()).unwrap());
+
+            Self {
+                sender_router,
+                sender_iface,
+                sender_sockets,
+                sender_handle,
+                sender_ip,
+                sender_port,
+                receiver_service,
+                receiver_sockets: Arc::new(SocketSetWrapper::new()),
+                receiver_ip: IpAddress::Ipv4(receiver_ipv4),
+                tick: 0,
+            }
+        }
+
+        fn bind_receiver(&self, port: u16) -> UdpSocket {
+            let sock = UdpSocket::new_in(Arc::clone(&self.receiver_sockets));
+            let ep = IpEndpoint::new(self.receiver_ip, port);
+            sock.with_smol_socket(|s| s.bind(ep).unwrap());
+            *sock.local_addr.lock() = Some(ep);
+            sock
+        }
+
+        fn pump(&mut self, rounds: usize) {
+            for _ in 0..rounds {
+                self.tick += 1;
+                let ts = Instant::from_millis(self.tick);
+                self.sender_router
+                    .poll(ts, &mut self.sender_sockets, |_, _| {});
+                self.sender_iface
+                    .poll(ts, &mut self.sender_router, &mut self.sender_sockets);
+                self.sender_router.dispatch(ts, &mut self.sender_sockets);
+                self.receiver_service.poll(&self.receiver_sockets);
+            }
+        }
+
+        fn send_datagram(&mut self, dst_port: u16, payload: &[u8]) {
+            let remote = IpEndpoint::new(self.receiver_ip, dst_port);
+            self.sender_sockets
+                .get_mut::<smol::Socket>(self.sender_handle)
+                .send_slice(payload, UdpMetadata::from(remote))
+                .unwrap();
+            // Fragmented datagrams need more poll rounds than single-frame packets.
+            let rounds = (payload.len() / 1400).saturating_add(4);
+            self.pump(rounds);
+        }
+
+        fn send_numbered_batch(&mut self, dst_port: u16, count: u32, payload_len: usize) {
+            for seq in 0..count {
+                let pkt = make_numbered_packet(seq, payload_len);
+                self.send_datagram(dst_port, &pkt);
+            }
+        }
+    }
+
+    fn make_numbered_packet(seq: u32, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        buf[..4].copy_from_slice(&seq.to_be_bytes());
+        for (i, b) in buf[4..].iter_mut().enumerate() {
+            *b = ((seq as usize).wrapping_mul(31).wrapping_add(i)) as u8;
+        }
+        buf
+    }
+
+    fn verify_numbered_packet(buf: &[u8]) -> u32 {
+        let seq = u32::from_be_bytes(buf[..4].try_into().unwrap());
+        let expected = make_numbered_packet(seq, buf.len());
+        assert_eq!(buf, expected.as_slice(), "corrupted payload for seq={seq}");
+        seq
+    }
+
+    fn get_rcvbuf(sock: &UdpSocket) -> usize {
+        let mut size = 0usize;
+        sock.get_option(GetSocketOption::ReceiveBuffer(&mut size))
+            .unwrap();
+        size
+    }
+
+    fn set_rcvbuf(sock: &UdpSocket, requested: usize) {
+        sock.set_option(SetSocketOption::ReceiveBuffer(&requested))
+            .unwrap();
+    }
+
+    fn drain_numbered(
+        sock: &UdpSocket,
+        expected_len: usize,
+        expected_sender: SocketAddr,
+    ) -> (Vec<u32>, usize) {
+        let mut buf = vec![0u8; expected_len + 64];
+        let mut seqs = Vec::new();
+        let mut total_bytes = 0usize;
+        loop {
+            let mut from = SocketAddrEx::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+            let mut opts = RecvOptions {
+                from: Some(&mut from),
+                ..RecvOptions::default()
+            };
+            match sock.try_recv(&mut buf[..], &mut opts) {
+                Ok(n) => {
+                    assert_eq!(n, expected_len);
+                    assert_eq!(from.into_ip().unwrap(), expected_sender);
+                    seqs.push(verify_numbered_packet(&buf[..n]));
+                    total_bytes += n;
+                }
+                Err(NetError::WouldBlock) => break,
+                Err(e) => panic!("unexpected recv error: {e:?}"),
+            }
+        }
+        (seqs, total_bytes)
+    }
+
+    #[test]
+    fn so_rcvbuf_follows_linux_doubling_clamping_and_per_socket_isolation() {
+        let sock_small = UdpSocket::new();
+        let sock_large = UdpSocket::new();
+
+        // Fresh sockets report the default 64 KiB budget.
+        assert_eq!(get_rcvbuf(&sock_small), UDP_RX_BUF_LEN);
+        assert_eq!(get_rcvbuf(&sock_large), UDP_RX_BUF_LEN);
+
+        // Two sockets independently request 8 KiB and 128 KiB -> Linux doubles
+        // both to 16 KiB and 256 KiB below the cap.
+        set_rcvbuf(&sock_small, 8 * 1024);
+        set_rcvbuf(&sock_large, 128 * 1024);
+        assert_eq!(get_rcvbuf(&sock_small), 16 * 1024);
+        assert_eq!(get_rcvbuf(&sock_large), 256 * 1024);
+
+        // Adjusting one socket must leave the other unchanged.
+        set_rcvbuf(&sock_small, 16 * 1024);
+        assert_eq!(get_rcvbuf(&sock_small), 32 * 1024);
+        assert_eq!(get_rcvbuf(&sock_large), 256 * 1024);
+
+        // Lower-bound clamp matches Linux SOCK_MIN_RCVBUF (2304).
+        for req in [0usize, 1, 1024, 1152] {
+            set_rcvbuf(&sock_small, req);
+            assert_eq!(get_rcvbuf(&sock_small), UDP_RX_BUF_MIN);
+        }
+        assert_eq!(get_rcvbuf(&sock_large), 256 * 1024);
+
+        // Upper-bound clamp prevents unbounded per-socket memory growth.
+        for req in [
+            UDP_RX_BUF_MAX_REQUEST,
+            UDP_RX_BUF_MAX_REQUEST * 2,
+            usize::MAX,
+        ] {
+            set_rcvbuf(&sock_small, req);
+            assert_eq!(get_rcvbuf(&sock_small), UDP_RX_BUF_MAX_REQUEST * 2);
+        }
+        assert_eq!(get_rcvbuf(&sock_large), 256 * 1024);
+    }
+
+    #[test]
+    fn so_rcvbuf_tiers_control_actual_queued_capacity_over_memory_nic() {
+        let mut net = MemoryNicPair::new(10, 41000);
+        let expected_sender = SocketAddr::new(IpAddr::V4(net.sender_ip), net.sender_port);
+
+        let sock_small = net.bind_receiver(51001);
+        let sock_large = net.bind_receiver(51002);
+        set_rcvbuf(&sock_small, 8 * 1024);
+        set_rcvbuf(&sock_large, 128 * 1024);
+        assert_eq!(get_rcvbuf(&sock_small), 16 * 1024);
+        assert_eq!(get_rcvbuf(&sock_large), 256 * 1024);
+
+        let batch_count = 256u32;
+        let payload_len = 1024usize;
+        net.send_numbered_batch(51001, batch_count, payload_len);
+        net.send_numbered_batch(51002, batch_count, payload_len);
+
+        // Read only after transmission completes.
+        let (small_seqs, small_bytes) = drain_numbered(&sock_small, payload_len, expected_sender);
+        let (large_seqs, large_bytes) = drain_numbered(&sock_large, payload_len, expected_sender);
+
+        let per_pkt_cost = payload_len + UDP_RX_PACKET_OVERHEAD;
+        let expected_small = (16 * 1024) / per_pkt_cost;
+        let expected_large = (256 * 1024) / per_pkt_cost;
+        assert_eq!(small_seqs.len(), expected_small);
+        assert_eq!(small_bytes, expected_small * payload_len);
+        assert!(small_seqs.iter().copied().eq(0..expected_small as u32));
+
+        assert_eq!(large_seqs.len(), expected_large);
+        assert_eq!(large_bytes, expected_large * payload_len);
+        assert!(large_seqs.iter().copied().eq(0..expected_large as u32));
+        assert!(large_seqs.len() > small_seqs.len());
+        assert!(
+            large_bytes > UDP_RX_BUF_LEN,
+            "large tier must queue more than the old 64 KiB limit: got {large_bytes} bytes"
+        );
+        assert_eq!(sock_small.rx_queue.used_bytes(), 0);
+        assert_eq!(sock_large.rx_queue.used_bytes(), 0);
+        std::println!(
+            "AFTER small(req=8KiB):   get={}, recv_pkts={}, recv_bytes={}",
+            get_rcvbuf(&sock_small),
+            small_seqs.len(),
+            small_bytes
+        );
+        std::println!(
+            "AFTER large(req=128KiB): get={}, recv_pkts={}, recv_bytes={}",
+            get_rcvbuf(&sock_large),
+            large_seqs.len(),
+            large_bytes
+        );
+    }
+
+    #[test]
+    fn so_rcvbuf_shrink_preserves_queued_datagrams_and_enforces_new_limit() {
+        let mut net = MemoryNicPair::new(11, 41001);
+        let expected_sender = SocketAddr::new(IpAddr::V4(net.sender_ip), net.sender_port);
+
+        let sock = net.bind_receiver(51011);
+        set_rcvbuf(&sock, 128 * 1024);
+        assert_eq!(get_rcvbuf(&sock), 256 * 1024);
+
+        let batch_count = 256u32;
+        let payload_len = 1024usize;
+        let per_pkt_cost = payload_len + UDP_RX_PACKET_OVERHEAD;
+        let expected_large = (256 * 1024) / per_pkt_cost;
+        let expected_small = (16 * 1024) / per_pkt_cost;
+
+        net.send_numbered_batch(51011, batch_count, payload_len);
+        assert!(sock.rx_queue.used_bytes() > 16 * 1024);
+
+        // Shrink from 128 KiB to 8 KiB while queued payload far exceeds the small tier.
+        set_rcvbuf(&sock, 8 * 1024);
+        assert_eq!(get_rcvbuf(&sock), 16 * 1024);
+
+        // New arrivals while still over the shrunk limit must be dropped.
+        let extra = make_numbered_packet(9999, payload_len);
+        net.send_datagram(51011, &extra);
+
+        // Previously queued datagrams remain readable in original order and content.
+        let (pre_seqs, pre_bytes) = drain_numbered(&sock, payload_len, expected_sender);
+        assert_eq!(pre_seqs.len(), expected_large);
+        assert_eq!(pre_bytes, expected_large * payload_len);
+        assert!(pre_seqs.iter().copied().eq(0..expected_large as u32));
+        assert_eq!(sock.rx_queue.used_bytes(), 0);
+        assert!(!sock.poll().contains(IoEvents::IN));
+
+        // After draining, sending the same batch enforces the shrunk 8 KiB tier.
+        net.send_numbered_batch(51011, batch_count, payload_len);
+        let (post_seqs, post_bytes) = drain_numbered(&sock, payload_len, expected_sender);
+        assert_eq!(post_seqs.len(), expected_small);
+        assert_eq!(post_bytes, expected_small * payload_len);
+        assert!(post_seqs.iter().copied().eq(0..expected_small as u32));
+        assert_eq!(sock.rx_queue.used_bytes(), 0);
+        std::println!(
+            "SHRINK 128KiB->8KiB: get={}, pre_drain_pkts={} ({} B), post_resend_pkts={} ({} B)",
+            get_rcvbuf(&sock),
+            pre_seqs.len(),
+            pre_bytes,
+            post_seqs.len(),
+            post_bytes
+        );
+    }
+
+    #[test]
+    fn so_rcvbuf_shrink_accepts_new_packets_once_drained_below_new_limit() {
+        let mut net = MemoryNicPair::new(12, 41002);
+        let expected_sender = SocketAddr::new(IpAddr::V4(net.sender_ip), net.sender_port);
+
+        let sock = net.bind_receiver(51012);
+        set_rcvbuf(&sock, 128 * 1024);
+        let payload_len = 1024usize;
+        let per_pkt_cost = payload_len + UDP_RX_PACKET_OVERHEAD;
+        let expected_small = (16 * 1024) / per_pkt_cost;
+
+        // Queue 30 packets (> small tier of 12), then shrink to 8 KiB.
+        net.send_numbered_batch(51012, 30, payload_len);
+        set_rcvbuf(&sock, 8 * 1024);
+
+        // Drain 26 packets, leaving 4 packets (4 * 1280 = 5120 B < 16384 B).
+        let mut buf = vec![0u8; payload_len];
+        for seq in 0..26u32 {
+            let n = sock
+                .try_recv(&mut buf[..], &mut RecvOptions::default())
+                .unwrap();
+            assert_eq!(n, payload_len);
+            assert_eq!(verify_numbered_packet(&buf[..n]), seq);
+        }
+
+        // Now send 20 new packets (seqs 100..120): only `expected_small - 4` should fit.
+        let additional_slots = expected_small - 4;
+        for seq in 100..120u32 {
+            let pkt = make_numbered_packet(seq, payload_len);
+            net.send_datagram(51012, &pkt);
+        }
+
+        let (remaining_seqs, _) = drain_numbered(&sock, payload_len, expected_sender);
+        let mut expected = (26..30u32).collect::<Vec<_>>();
+        expected.extend(100..(100 + additional_slots as u32));
+        assert_eq!(remaining_seqs, expected);
+    }
+
+    #[test]
+    fn so_rcvbuf_bounds_zero_length_flood_and_allows_single_oversized_on_empty() {
+        let mut net = MemoryNicPair::new(13, 41003);
+        let sock = net.bind_receiver(51013);
+        set_rcvbuf(&sock, 8 * 1024);
+        assert_eq!(get_rcvbuf(&sock), 16 * 1024);
+
+        // 500 zero-length datagrams must be capped by per-packet overhead accounting.
+        for _ in 0..500 {
+            net.send_datagram(51013, &[]);
+        }
+        let max_zero_pkts = (16 * 1024) / UDP_RX_PACKET_OVERHEAD;
+        assert_eq!(
+            sock.rx_queue.used_bytes(),
+            max_zero_pkts * UDP_RX_PACKET_OVERHEAD
+        );
+        let mut count = 0usize;
+        let mut buf = [0u8; 8];
+        while let Ok(n) = sock.try_recv(&mut buf[..], &mut RecvOptions::default()) {
+            assert_eq!(n, 0);
+            count += 1;
+        }
+        assert_eq!(count, max_zero_pkts);
+        assert_eq!(sock.rx_queue.used_bytes(), 0);
+
+        // On an empty queue, a single datagram larger than SO_RCVBUF still makes
+        // progress (matching Linux), while any second datagram is dropped.
+        let big = make_numbered_packet(77, 20_000);
+        let second = make_numbered_packet(78, 1024);
+        net.send_datagram(51013, &big);
+        net.send_datagram(51013, &second);
+
+        let mut recv_buf = vec![0u8; 24_000];
+        let n = sock
+            .try_recv(&mut recv_buf[..], &mut RecvOptions::default())
+            .unwrap();
+        assert_eq!(n, big.len());
+        assert_eq!(verify_numbered_packet(&recv_buf[..n]), 77);
+        assert_eq!(
+            sock.try_recv(&mut recv_buf[..], &mut RecvOptions::default()),
+            Err(NetError::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn udp_rx_queue_preserves_peek_trunc_and_poll_readiness() {
+        let mut net = MemoryNicPair::new(14, 41004);
+        let sock = net.bind_receiver(51014);
+        set_rcvbuf(&sock, 8 * 1024);
+        assert!(!sock.poll().contains(IoEvents::IN));
+
+        let pkt = make_numbered_packet(42, 1024);
+        net.send_datagram(51014, &pkt);
+        assert!(sock.poll().contains(IoEvents::IN));
+        let used_before_peek = sock.rx_queue.used_bytes();
+        assert_eq!(used_before_peek, 1024 + UDP_RX_PACKET_OVERHEAD);
+
+        // MSG_PEEK | MSG_TRUNC reports real length and keeps packet + budget intact.
+        let mut short = [0u8; 16];
+        let mut truncated = false;
+        let n = sock
+            .try_recv(
+                &mut short[..],
+                &mut RecvOptions {
+                    flags: RecvFlags::PEEK | RecvFlags::TRUNCATE,
+                    truncated: Some(&mut truncated),
+                    ..RecvOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(n, 1024);
+        assert!(truncated);
+        assert_eq!(&short[..], &pkt[..16]);
+        assert_eq!(sock.rx_queue.used_bytes(), used_before_peek);
+        assert!(sock.poll().contains(IoEvents::IN));
+
+        // Real recv consumes the packet, frees accounted bytes, and clears IN.
+        let mut full = vec![0u8; 1024];
+        let n = sock
+            .try_recv(&mut full[..], &mut RecvOptions::default())
+            .unwrap();
+        assert_eq!(n, 1024);
+        assert_eq!(full, pkt);
+        assert_eq!(sock.rx_queue.used_bytes(), 0);
+        assert!(!sock.poll().contains(IoEvents::IN));
+    }
 }

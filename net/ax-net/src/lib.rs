@@ -741,7 +741,7 @@ pub fn init_vsock(
 
 fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
     loop {
-        let more = get_service().poll(&mut SOCKET_SET.inner.lock());
+        let more = get_service().poll(&SOCKET_SET);
         if let Some(reason) = budget.consume(ax_hal::time::monotonic_time_nanos()) {
             // The protocol executor runs on the protocol owner CPU, and the
             // executor thread is pinned there, so the current CPU is its owner.
