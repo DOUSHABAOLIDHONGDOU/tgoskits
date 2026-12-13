@@ -81,8 +81,10 @@ const ORPHAN_TIMEWAIT_BUCKETS: usize = 128;
 
 /// Move a TCP socket to the orphan pool.
 ///
-/// Called from TcpSocket::drop() after shutdown and endpoint cleanup.
-pub(crate) fn add_orphan(handle: SocketHandle, timestamp: Instant) {
+/// Called after a connected socket or a listener's pending child loses its owner.
+pub(crate) fn add_orphan(handle: SocketHandle) {
+    let timestamp =
+        Instant::from_micros_const((ax_hal::time::monotonic_time_nanos() / 1_000) as i64);
     ORPHAN_SOCKETS.lock().push(OrphanSocket {
         handle,
         orphaned_at: timestamp,
