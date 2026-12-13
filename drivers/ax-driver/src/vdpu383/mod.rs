@@ -109,9 +109,29 @@ fn run_clip(decoder: &mut Decoder) -> Result<(), OnProbeError> {
              sha256={hash:x}",
             frame.width, frame.height, frame.len, frame.status
         );
+        #[cfg(feature = "vdpu383-capture")]
+        emit_pixels(count, &output[..frame.len]);
         count += 1;
         data = tail;
     }
     info!("VDPU383_DONE frames={count} format=NV12 busy_ns={elapsed}");
     Ok(())
+}
+
+/// Export only the decoded portion of this built-in synthetic video. Use
+/// indexed chunks so lost or interleaved UART lines are detected on the host.
+#[cfg(feature = "vdpu383-capture")]
+fn emit_pixels(index: usize, bytes: &[u8]) {
+    const CHUNK: usize = 128;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut text = alloc::string::String::with_capacity(CHUNK * 2);
+    for (n, data) in bytes.chunks(CHUNK).enumerate() {
+        text.clear();
+        for &byte in data {
+            text.push(HEX[usize::from(byte >> 4)] as char);
+            text.push(HEX[usize::from(byte & 15)] as char);
+        }
+        let offset = n * CHUNK;
+        info!("VDPU383_BYTES index={index} offset={offset} data={text}");
+    }
 }

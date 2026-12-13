@@ -100,3 +100,20 @@ python3 benchmarks/starry/rock-4d-vdpu383/compare.py \
 ```
 
 软件解码将 I420 转为 NV12，硬件路径将 DMA 区复制到同格式的输出缓冲。双方均在计时区外做文件 I/O 和校验。同步轮询期间 CPU 不能让出该核，记录解码调用总时长作为这一核的忙时估计，可能包含抢占和中断开销。以 12 帧的名义播放时长 0.5 秒为分母，换算等帧率的单核时间占比。该换算不代表整机实时 CPU 采样，也不代表长片性能。
+
+## 下一轮像素诊断
+
+[已上板的自测版本](https://github.com/DOUSHABAOLIDHONGDOU/tgoskits/commit/c848a50b4) 只记录了摘要。新增的 `vdpu383-capture` 是单独选择的诊断配置，额外逐块打印合成片源的解码结果。它已交叉构建，尚未在实板运行。普通内核和 `build.toml` 都不输出像素。保留原卡默认内核，冷启动核对分区和备份后再从内存试启动。不要在分区表异常时向启动分区写入任何内容。
+
+```sh
+B=benchmarks/starry/rock-4d-vdpu383
+cargo xtask starry build --preset rock-4d -c "$B/capture.toml"
+# Boot this image and record the entire raw console to capture.log
+python3 "$B/inspect_pixels.py" sw.nv12 capture.log
+python3 "$B/compare.py" drivers/ax-driver/src/vdpu383/clip.h264 sw.nv12 sw.log capture.log
+(cd "$B" && python3 -B -m unittest -v test_compare)
+```
+
+[诊断脚本](inspect_pixels.py) 要求每帧 720 段、每段 128 字节，帧号、偏移、总数和 SHA-256 均吻合后才比较 Y、U、V 三个分量。报告各分量不同的样本数、最大绝对差和第一个差异坐标，UV 坐标按 160×96 表示。若仅交换 U、V 即可吻合会指出该现象，仍保留原始失败判定。串口丢行或混入输出时需重新采集。该模式会增加帧间等待，不适合做性能结论。
+
+开发检查包括相关 21 个包的标准库测试、ax-driver 的 61 项配置检查、rockchip-vdpu383 与 rockchip-soc 的 Clippy，以及 5 个离线日志测试。离线测试使用明确标注的模拟字节检查导出顺序、丢段、内容损坏和通道定位，并断言已发布的失败样本无法误判为通过。此前九项独立的板级验证见 [验收汇总](../rock-4d-validation/README.md)。

@@ -68,6 +68,7 @@ rknpu = ["rockchip-pm", "rockchip-soc", "dep:rockchip-npu"]
 rga = ["rockchip-pm", "rockchip-soc", "dep:rockchip-rga"]
 jpeg = ["rockchip-pm", "rockchip-soc", "dep:rockchip-jpeg"]
 jpu-selftest = ["jpeg"]
+vdpu383-capture = ["vdpu383-selftest"]
 vdpu383-selftest = ["rockchip-pm", "rockchip-soc", "dep:rockchip-vdpu383", "dep:sha2"]
 rockchip-sdhci = [
     "block",
