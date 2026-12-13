@@ -47,6 +47,7 @@ rockchip-npu
 rockchip-pwm
 rockchip-rga
 rockchip-soc
+rockchip-vdpu383
 sg200x-pwm
 some-serial
 virtio-gpu

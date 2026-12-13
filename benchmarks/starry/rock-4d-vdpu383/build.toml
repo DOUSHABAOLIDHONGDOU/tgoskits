@@ -1,0 +1,12 @@
+# Extra config replaces the preset feature list. Keep the ROCK 4D peripherals.
+features = [
+    "ax-driver/list-pci-devices",
+    "ax-driver/realtek-rtl8125",
+    "ax-driver/rk-gmac",
+    "ax-driver/rockchip-dwc-xhci",
+    "ax-driver/rockchip-dwmmc",
+    "ax-driver/rockchip-sdhci",
+    "ax-driver/rockchip-soc",
+    "rknpu",
+    "ax-driver/vdpu383-selftest",
+]
