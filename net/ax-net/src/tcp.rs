@@ -847,6 +847,19 @@ impl SocketOps for TcpSocket {
             }
         }
 
+        // SHUT_WR pushes the last data and FIN. An immediate zero-linger close
+        // would otherwise abort the socket before the executor saw either.
+        // Wait for local dispatch only, outside the state and socket-set locks.
+        if how.has_write() {
+            let linger = self.general.linger();
+            if linger.enabled
+                && linger.seconds == 0
+                && self.with_smol_socket(|socket| socket.send_queue() != 0)
+            {
+                crate::flush_egress();
+            }
+        }
+
         // listener
         if let Ok(guard) = self.state.lock(State::Listening) {
             guard.transit(State::Closed, || {
