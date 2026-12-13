@@ -137,7 +137,23 @@ int main(void)
     int peer = accept(listener, NULL, NULL);
     check(peer >= 0, "accept TCP client");
     check_linger(listener, &address);
+    /* A shutdown probe can complete its handshake while the server exits. */
+    int probe = socket(AF_INET, SOCK_STREAM, 0);
+    struct pollfd pending = { .fd = listener, .events = POLLIN };
+    int waiting = probe >= 0 &&
+                  connect(probe, (struct sockaddr *)&address, sizeof(address)) == 0 &&
+                  poll(&pending, 1, 3000) == 1 && (pending.revents & POLLIN);
+    check(waiting, "probe reaches the accept queue before listener close");
     close(listener);
+    if (waiting) {
+        char byte;
+        struct pollfd probe_poll = { .fd = probe, .events = POLLIN };
+        check(poll(&probe_poll, 1, 3000) == 1 &&
+                  recv(probe, &byte, 1, MSG_DONTWAIT) < 0 && errno == ECONNRESET,
+              "closing a listener resets its unaccepted probe");
+    }
+    if (probe >= 0)
+        close(probe);
     if (peer < 0) {
         close(client);
         return 1;
