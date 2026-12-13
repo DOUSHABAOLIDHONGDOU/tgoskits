@@ -60,12 +60,23 @@ def compare(clip, raw, software, hardware):
     require(total == int(hw[0][1]), 'elapsed sum')
     print(f'completed={count} equal={count-len(mismatches)} 320x192 NV12 clip_sha256={digest}')
     print(f'SW wall_ns={wall} cpu_ns={cpu} busy_percent={100*cpu/wall:.2f}')
-    print(f'HW synchronous_poll_ns={total}')
-    # Busy fraction for equal, nominal 24 fps playback. No idle waits in either run.
-    print(f'24fps one_core_estimate SW={cpu/5e6:.3f}% HW={total/5e6:.3f}%')
-
+    samples = re.findall(r'VDPU383_CPU index=(\d+) task_ns=(\d+)(?=\s|$)', hardware)
+    valid = (len(samples) == hardware.count('VDPU383_CPU') == count and
+             all(int(n) == i and 0 < int(ns) <= int(results[i][2])
+                 for i, (n, ns) in enumerate(samples)))
+    if valid:
+        thread = sum(int(ns) for _, ns in samples)
+        print(f'HW synchronous_poll_ns={total} task_cpu_ns={thread} '
+              f'busy_percent={100*thread/total:.2f}')
+        # Both paths use CPU time over the same nominal playback interval.
+        video_ns = count * 1e9 / 24
+        print(f'24fps one_core_estimate SW={100*cpu/video_ns:.3f}% '
+              f'HW={100*thread/video_ns:.3f}%')
+    else:
+        print(f'HW synchronous_poll_ns={total} task_cpu_ns=unavailable')
     require(not mismatches, f'pixel mismatch on frames {mismatches}')
     require('ARCEOS_PANIC_EMERGENCY' not in hardware, 'kernel panic in capture')
+    require(valid, 'missing, out-of-order or invalid hardware thread CPU samples')
     print('PASS')
 
 

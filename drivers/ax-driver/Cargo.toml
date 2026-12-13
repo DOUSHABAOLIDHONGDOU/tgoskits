@@ -69,7 +69,7 @@ rga = ["rockchip-pm", "rockchip-soc", "dep:rockchip-rga"]
 jpeg = ["rockchip-pm", "rockchip-soc", "dep:rockchip-jpeg"]
 jpu-selftest = ["jpeg"]
 vdpu383-capture = ["vdpu383-selftest"]
-vdpu383-selftest = ["rockchip-pm", "rockchip-soc", "dep:rockchip-vdpu383", "dep:sha2"]
+vdpu383-selftest = ["rockchip-pm", "rockchip-soc", "dep:ax-task", "dep:rockchip-vdpu383", "dep:sha2"]
 rockchip-sdhci = [
     "block",
     "rockchip-pm",
@@ -172,6 +172,7 @@ smccc = { version = "0.2", optional = true }
 ax-lazyinit = { workspace = true, optional = true }
 ax-alloc = { workspace = true, optional = true }
 ax-sync = { workspace = true, optional = true }
+ax-task = { workspace = true, optional = true }
 axklib.workspace = true
 bitflags = { workspace = true, optional = true }
 crab-usb = { workspace = true, optional = true }

@@ -94,14 +94,30 @@ fn run_clip(decoder: &mut Decoder) -> Result<(), OnProbeError> {
     let mut elapsed = 0u64;
     let mut count = 0usize;
     let now = axklib::time::monotonic_nanos;
+    // The post-kernel probe runs on one scheduler thread. Use its own
+    // charged time, including the live running interval, across preemption.
+    let thread = ax_task::thread::current::current_thread_handle().ok();
+    let task_clock = || {
+        let sample = thread.as_ref()?.runtime().ok()?;
+        sample.is_running().then(|| sample.charged_runtime_ns())
+    };
     info!("VDPU383_INPUT sha256={:x}", Sha256::digest(data));
     while !data.is_empty() {
         let start = now();
+        let cpu_start = task_clock();
         let (frame, tail) = decoder.decode(data, &mut output, now).map_err(|e| {
             log::error!("VDPU383_FAIL index={count} error={e:?}");
             OnProbeError::other(format!("VDPU383 frame {count}: {e:?}"))
         })?;
+        let cpu_end = task_clock();
         let busy = now().saturating_sub(start);
+        // A missing sample invalidates the CPU comparison but must not
+        // discard useful pixels or masquerade as a zero-cost decode.
+        let charged = cpu_start.zip(cpu_end).and_then(|(a, b)| b.checked_sub(a));
+        match charged.filter(|&ns| ns > 0 && ns <= busy) {
+            Some(ns) => info!("VDPU383_CPU index={count} task_ns={ns}"),
+            None => log::warn!("VDPU383_CPU index={count} unavailable"),
+        }
         elapsed += busy;
         let hash = Sha256::digest(&output[..frame.len]);
         info!(

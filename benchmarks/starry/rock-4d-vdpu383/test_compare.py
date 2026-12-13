@@ -23,25 +23,32 @@ class LogChecks(unittest.TestCase):
         for i in range(COUNT):
             sha = hashlib.sha256(cls.raw[i*SIZE:(i+1)*SIZE]).hexdigest()
             cls.sw += f"SW_HASH {i} {sha}  -\n"
+            cls.hw += f"VDPU383_CPU index={i} task_ns=7\n"
             cls.hw += (f"VDPU383_FRAME index={i} width=320 height=192 bytes={SIZE} "
                        f"irq=0x1 ns=10 sha256={sha}\n")
         cls.hw += "VDPU383_DONE frames=12 format=NV12 busy_ns=120\n"
 
     def run_compare(self, raw, hw):
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as report:
             compare(self.clip, raw, self.sw, hw)
+        return report.getvalue()
 
     def test_fixture_and_reference(self):
-        self.run_compare(self.raw, self.hw)
+        report = self.run_compare(self.raw, self.hw)
+        self.assertIn("HW synchronous_poll_ns=120 task_cpu_ns=84 busy_percent=70.00", report)
         self.run_compare(None, self.hw)
 
     def test_fail_closed(self):
         for change in [("irq=0x1", "irq=0x3"), ("bytes=92160", "bytes=0"),
-                       ("index=1 ", "index=2 "), ("busy_ns=120", "busy_ns=0"),
+                       ("FRAME index=1 ", "FRAME index=2 "),
+                       ("CPU index=1 ", "CPU index=2 "),
+                       ("task_ns=7", "task_ns=11"), ("task_ns=7", "task_ns=0"),
+                       ("task_ns=7", "unavailable"), ("busy_ns=120", "busy_ns=0"),
                        ("VDPU383_INPUT", "missing"), ("VDPU383_DONE", "missing")]:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.run_compare(self.raw, self.hw.replace(*change, 1))
-        for hw in (self.hw * 2, self.hw + "VDPU383_FAIL",
+        missing = "\n".join(line for line in self.hw.splitlines() if "VDPU383_CPU" not in line)
+        for hw in (missing, self.hw * 2, self.hw + "VDPU383_FAIL",
                    self.hw + "ARCEOS_PANIC_EMERGENCY"):
             with self.assertRaises(ValueError):
                 self.run_compare(self.raw, hw)
