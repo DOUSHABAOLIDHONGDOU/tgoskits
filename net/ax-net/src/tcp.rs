@@ -93,6 +93,8 @@ pub struct TcpSocket {
     general: GeneralOptions,
     /// Pending Linux errno-style connection error.
     pending_error: AtomicI32,
+    /// A reset is consumed once across read, write and SO_ERROR, under SOCKET_SET.
+    reset_consumed: AtomicBool,
     /// TCP_KEEPIDLE value in seconds.
     keep_idle_secs: AtomicU32,
     /// TCP_KEEPINTVL value in seconds.
@@ -131,6 +133,7 @@ impl TcpSocket {
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
             pending_error: AtomicI32::new(0),
+            reset_consumed: AtomicBool::new(false),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
             keep_count: AtomicU32::new(TCP_KEEPCNT_DEFAULT),
@@ -170,6 +173,7 @@ impl TcpSocket {
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
             pending_error: AtomicI32::new(0),
+            reset_consumed: AtomicBool::new(false),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
             keep_count: AtomicU32::new(TCP_KEEPCNT_DEFAULT),
@@ -334,6 +338,45 @@ impl TcpSocket {
         events
     }
 
+    // smoltcp retains unread bytes on RST. Once drained, peek(0) distinguishes
+    // an orderly FIN (Finished) from an aborted established stream (InvalidState).
+    fn reset_pending(&self, socket: &mut smol::Socket) -> bool {
+        self.state.get() == State::Connected
+            && socket.state() == smol::State::Closed
+            && !self.reset_consumed.load(Ordering::Relaxed)
+            && !matches!(socket.peek(0), Err(smol::RecvError::Finished))
+    }
+
+    fn take_reset(&self, socket: &mut smol::Socket) -> bool {
+        if !self.reset_pending(socket) {
+            return false;
+        }
+        self.reset_consumed.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// Starts a positive SO_LINGER close on the final file reference. The OS
+    /// owns the interruptible wait. Timeouts leave FIN processing to the stack.
+    pub fn begin_linger(&self) -> Option<core::time::Duration> {
+        let linger = self.general.linger();
+        if !linger.enabled || linger.seconds == 0 || self.state.get() != State::Connected {
+            return None;
+        }
+        self.with_smol_socket(|socket| socket.close());
+        request_poll();
+        Some(core::time::Duration::from_secs(linger.seconds.into()))
+    }
+
+    /// Reports whether the peer still owes an ACK for queued data or our FIN.
+    pub fn linger_pending(&self) -> bool {
+        self.with_smol_socket(|socket| {
+            matches!(
+                socket.state(),
+                smol::State::FinWait1 | smol::State::Closing | smol::State::LastAck
+            )
+        })
+    }
+
     fn poll_stream(&self) -> IoEvents {
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
@@ -343,6 +386,10 @@ impl TcpSocket {
                     && (!socket.may_recv() || socket.can_recv()),
             );
             events.set(IoEvents::OUT, !socket.may_send() || socket.can_send());
+            if self.state.get() == State::Connected && socket.state() == smol::State::Closed {
+                events |= IoEvents::HUP | IoEvents::RDHUP;
+                events.set(IoEvents::ERR, self.reset_pending(socket));
+            }
         });
         events
     }
@@ -364,7 +411,13 @@ impl Configurable for TcpSocket {
         use GetSocketOption as O;
 
         if let O::Error(error) = option {
-            **error = self.pending_error.swap(0, Ordering::AcqRel);
+            **error = self.with_smol_socket(|socket| {
+                if self.take_reset(socket) {
+                    syscalls::Errno::ECONNRESET.into_raw()
+                } else {
+                    self.pending_error.swap(0, Ordering::AcqRel)
+                }
+            });
             return Ok(true);
         }
 
@@ -601,6 +654,7 @@ impl SocketOps for TcpSocket {
                 accepted.local_endpoint,
                 accepted.remote_endpoint,
             );
+            socket.general.inherit_linger(&self.general);
             socket.general.set_ip_tos(self.general.ip_tos());
             socket.sync_egress_ip_tos();
             debug!(
@@ -617,7 +671,11 @@ impl SocketOps for TcpSocket {
         }
         request_poll();
         let result = self.with_smol_socket(|socket| {
-            if !socket.is_active() {
+            if self.take_reset(socket) {
+                Err(NetError::ConnectionReset)
+            } else if self.state.get() == State::Connected && !socket.may_send() {
+                Err(NetError::BrokenPipe)
+            } else if !socket.is_active() {
                 Err(NetError::NotConnected)
             } else if !socket.can_send() {
                 Err(NetError::WouldBlock)
@@ -687,6 +745,8 @@ impl SocketOps for TcpSocket {
                     }
                     Ok(total)
                 }
+            } else if self.take_reset(socket) {
+                Err(NetError::ConnectionReset)
             } else if !socket.may_recv() {
                 Ok(0)
             } else {
@@ -813,7 +873,9 @@ impl Pollable for TcpSocket {
             State::Listening => self.poll_listener(),
             State::Busy => IoEvents::empty(),
         };
-        events.set(IoEvents::RDHUP, self.rx_closed.load(Ordering::Acquire));
+        if self.rx_closed.load(Ordering::Acquire) {
+            events |= IoEvents::RDHUP;
+        }
         events
     }
 
@@ -919,8 +981,26 @@ impl Drop for TcpSocket {
             LISTEN_TABLE.unlisten(endpoint);
         }
 
+        let linger = self.general.linger();
         let should_orphan = self.with_smol_socket(|socket| {
             let state = socket.state();
+            if linger.enabled
+                && linger.seconds == 0
+                && matches!(
+                    state,
+                    smol::State::Established
+                        | smol::State::CloseWait
+                        | smol::State::FinWait1
+                        | smol::State::FinWait2
+                        | smol::State::Closing
+                        | smol::State::LastAck
+                )
+            {
+                socket.abort();
+                // The protocol executor owns egress. Keep this handle alive
+                // until it has dispatched the reset, even if TX was empty.
+                return socket.remote_endpoint().is_some();
+            }
             let should_orphan = matches!(
                 state,
                 smol::State::Established
