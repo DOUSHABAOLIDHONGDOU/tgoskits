@@ -125,15 +125,15 @@ impl OpenOptions {
                 Err(err) => return Err(err),
             };
             check_mount(&dir, &next)?;
+            if last && self.create_new {
+                return Err(VfsError::AlreadyExists);
+            }
             if next.node_type() == NodeType::Symlink {
                 if last && self.no_follow && self.path {
                     return self._open(next, cred, false);
                 }
                 if flags.contains(ResolveFlags::NO_SYMLINKS) || links >= SYMLINKS_MAX {
                     return Err(VfsError::FilesystemLoop);
-                }
-                if last && self.create_new {
-                    return Err(VfsError::AlreadyExists);
                 }
                 if last && self.no_follow {
                     return Err(VfsError::FilesystemLoop);
@@ -147,9 +147,6 @@ impl OpenOptions {
                 continue;
             }
             if last {
-                if self.create_new {
-                    return Err(VfsError::AlreadyExists);
-                }
                 return self._open(next, cred, false);
             }
             next.check_is_dir()?;
