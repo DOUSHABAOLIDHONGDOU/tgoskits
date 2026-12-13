@@ -249,6 +249,15 @@ pub struct Ipv4MulticastMembership {
     pub interface: Ipv4MulticastInterface,
 }
 
+/// SO_LINGER state. Disabling the option leaves the saved timeout intact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Linger {
+    /// Whether close should apply the configured policy.
+    pub enabled: bool,
+    /// Zero requests a reset. Positive values bound graceful close in seconds.
+    pub seconds: u32,
+}
+
 define_options! {
     // ---- Socket level options (SO_*) ----
     ReuseAddress(bool),
@@ -258,6 +267,7 @@ define_options! {
     SendBuffer(usize),
     ReceiveBuffer(usize),
     KeepAlive(bool),
+    Linger(Linger),
     SendTimeout(Duration),
     ReceiveTimeout(Duration),
     SendBufferForce(usize),
