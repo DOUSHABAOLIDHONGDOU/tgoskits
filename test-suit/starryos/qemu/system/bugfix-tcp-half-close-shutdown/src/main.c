@@ -94,6 +94,36 @@ static void check_linger(int listener, const struct sockaddr_in *address)
     close(client);
 }
 
+/* An XML-RPC response uses separate writes for the headers and body. The
+ * server immediately shuts down the write side and closes the connection. */
+static void check_shutdown_reply(int listener, const struct sockaddr_in *address)
+{
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0 || connect(client, (const struct sockaddr *)address, sizeof(*address))) {
+        check(0, "connect shutdown reply client");
+        if (client >= 0)
+            close(client);
+        return;
+    }
+    int peer = accept(listener, NULL, NULL);
+    int sent = peer >= 0 && send(peer, "header", 6, MSG_NOSIGNAL) == 6 &&
+               send(peer, "body", 4, MSG_NOSIGNAL) == 4 && shutdown(peer, SHUT_WR) == 0;
+    if (peer >= 0)
+        close(peer);
+    char reply[10];
+    size_t offset = 0;
+    struct pollfd readable = { .fd = client, .events = POLLIN };
+    while (sent && offset < sizeof(reply) && poll(&readable, 1, 3000) == 1) {
+        ssize_t n = recv(client, reply + offset, sizeof(reply) - offset, MSG_DONTWAIT);
+        if (n <= 0)
+            break;
+        offset += (size_t)n;
+    }
+    check(offset == sizeof(reply) && !memcmp(reply, "headerbody", sizeof(reply)),
+          "SHUT_WR dispatches both response fragments before abortive close");
+    close(client);
+}
+
 int main(void)
 {
     static const char reply[] = "half-close reply";
@@ -137,6 +167,7 @@ int main(void)
     int peer = accept(listener, NULL, NULL);
     check(peer >= 0, "accept TCP client");
     check_linger(listener, &address);
+    check_shutdown_reply(listener, &address);
     /* A shutdown probe can complete its handshake while the server exits. */
     int probe = socket(AF_INET, SOCK_STREAM, 0);
     struct pollfd pending = { .fd = listener, .events = POLLIN };
