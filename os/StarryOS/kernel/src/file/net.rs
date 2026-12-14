@@ -90,6 +90,25 @@ impl Socket {
         }
     }
 
+    pub(super) fn linger_on_close(&self) {
+        let SocketInner::Tcp(tcp) = &self.inner else {
+            return;
+        };
+        let current = current_user_task();
+        if current.as_thread().signal().is_exiting() {
+            return;
+        }
+        if let Some(timeout) = tcp.begin_linger() {
+            // smoltcp has no FIN-ACK waker. Recheck without holding the socket
+            // lock and let the user wait boundary handle signals and deadlines.
+            let _ = block_on_user_timeout(&current, Some(timeout), async {
+                while tcp.linger_pending() {
+                    crate::task::future::sleep(core::time::Duration::from_millis(1)).await;
+                }
+            });
+        }
+    }
+
     /// Copies a task-owned source into kernel memory before entering ax-net.
     ///
     /// Some transports invoke `Read` callbacks while holding IRQ-safe spin
@@ -109,14 +128,23 @@ impl Socket {
         let policy = self
             .inner
             .send_wait_policy(options.flags.contains(SendFlags::DONTWAIT))?;
-        wait_socket_io(
+        let result = wait_socket_io(
             &current_user_task(),
             self,
             IoEvents::OUT,
             policy,
             StarryError::WouldBlock,
             || self.inner.try_send(&mut staging, &mut options),
-        )
+        );
+        if matches!(self.inner, SocketInner::Tcp(_))
+            && !options.flags.contains(SendFlags::NOSIGNAL)
+            && result
+                .as_ref()
+                .is_err_and(|err| err.linux_errno() == Errno::EPIPE)
+        {
+            super::pipe::raise_pipe();
+        }
+        result
     }
 
     /// Receives into kernel memory and copies to the task only after ax-net

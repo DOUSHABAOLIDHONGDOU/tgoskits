@@ -4,7 +4,7 @@ use core::net::Ipv4Addr;
 use ax_net::{
     InterfaceId, SocketOps,
     options::{
-        Configurable, GetSocketOption, Ipv4MulticastInterface, Ipv4MulticastMembership,
+        Configurable, GetSocketOption, Ipv4MulticastInterface, Ipv4MulticastMembership, Linger,
         SetSocketOption, TcpCongestionControl, TcpInfo, TcpInfoOptions, TcpState,
     },
 };
@@ -12,8 +12,8 @@ use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
     AF_INET6, IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, IP_MULTICAST_IF, IP_MULTICAST_LOOP,
     IP_MULTICAST_TTL, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
-    TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK,
-    TCPI_OPT_SYN_DATA, TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
+    TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
+    TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
 
 use crate::{
@@ -67,18 +67,33 @@ fn read_multicast_request(
     }
     // in_addr, ip_mreq and ip_mreqn are distinguished by the supplied length.
     // Read network-order addresses as bytes, and only the ifindex as native int.
-    let copy_len = if optlen >= 12 { 12 } else if optlen >= 8 { 8 } else { 4 };
+    let copy_len = if optlen >= 12 {
+        12
+    } else if optlen >= 8 {
+        8
+    } else {
+        4
+    };
     let bytes = optval.read_slice(current, copy_len)?;
-    let address = |offset: usize| Ipv4Addr::new(
-        bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3],
-    );
+    let address = |offset: usize| {
+        Ipv4Addr::new(
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        )
+    };
     let index = if copy_len == 12 {
         i32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
     } else {
         0
     };
     Ok(Ipv4MulticastMembership {
-        group: if copy_len >= 8 { address(0) } else { Ipv4Addr::UNSPECIFIED },
+        group: if copy_len >= 8 {
+            address(0)
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        },
         interface: Ipv4MulticastInterface {
             address: address(if copy_len >= 8 { 4 } else { 0 }),
             interface: (index != 0).then_some(InterfaceId::new(index as u32)),
@@ -442,7 +457,6 @@ macro_rules! call_dispatch {
             // smoltcp does not model path-MTU discovery, so it has no wire effect.
             (PROTO_IP, linux_raw_sys::net::IP_MTU_DISCOVER) => IpMtuDiscover as Int<u8>,
             // ---- Not yet implemented (add as needed) ----
-            // (SOL_SOCKET, SO_LINGER) => ...,         // TODO: needs close() linger semantics
             // (SOL_SOCKET, SO_RCVLOWAT) => ...,       // TODO: needs kernel support
             // (SOL_SOCKET, SO_SNDLOWAT) => ...,       // TODO: needs kernel support
             // (PROTO_TCP, TCP_CORK) => ...,           // TODO: needs smoltcp support
@@ -522,6 +536,22 @@ pub fn sys_getsockopt(
     }
     let socket = Socket::from_fd(fd)?;
 
+    if level == linux_raw_sys::net::SOL_SOCKET && optname == linux_raw_sys::net::SO_LINGER {
+        if (optlen as i32) < 0 {
+            return Err(StarryError::InvalidInput);
+        }
+        let mut linger = Linger::default();
+        socket.get_option(GetSocketOption::Linger(&mut linger))?;
+        let abi = [i32::from(linger.enabled), linger.seconds as i32];
+        let bytes = bytemuck::bytes_of(&abi);
+        let len = bytes.len().min(optlen as usize);
+        if len != 0 {
+            vm_write_slice(current, optval.as_ptr(), &bytes[..len])?;
+        }
+        optlen_ptr.write(current, len as socklen_t)?;
+        return Ok(0);
+    }
+
     // SO_TYPE is normally implied by the kernel socket variant. Raw and Unix
     // transports have multiple Linux-visible socket types, so query their
     // per-socket options instead.
@@ -579,7 +609,10 @@ pub fn sys_getsockopt(
     }
 
     if level == PROTO_IP
-        && matches!(optname, IP_MULTICAST_IF | IP_MULTICAST_TTL | IP_MULTICAST_LOOP)
+        && matches!(
+            optname,
+            IP_MULTICAST_IF | IP_MULTICAST_TTL | IP_MULTICAST_LOOP
+        )
     {
         let bytes = match optname {
             IP_MULTICAST_IF => {
@@ -779,6 +812,17 @@ pub fn sys_setsockopt(
     }
 
     let socket = Socket::from_fd(fd)?;
+    if level == linux_raw_sys::net::SOL_SOCKET && optname == linux_raw_sys::net::SO_LINGER {
+        if (optlen as i32) < size_of::<[i32; 2]>() as i32 {
+            return Err(StarryError::InvalidInput);
+        }
+        let [enabled, seconds] = optval.cast::<[i32; 2]>().read(current)?;
+        socket.set_option(SetSocketOption::Linger(&Linger {
+            enabled: enabled != 0,
+            seconds: seconds as u32,
+        }))?;
+        return Ok(0);
+    }
     if level == PROTO_TCP && optname == TCP_INFO {
         return Err(StarryError::from(Errno::ENOPROTOOPT));
     }
@@ -805,7 +849,8 @@ pub fn sys_setsockopt(
         match optname {
             IP_MULTICAST_IF => {
                 let interface = read_multicast_request(current, optval, optlen)?.interface;
-                socket.set_option(SetSocketOption::Ipv4MulticastInterface(&interface))
+                socket
+                    .set_option(SetSocketOption::Ipv4MulticastInterface(&interface))
                     .map_err(|error| multicast_option_error(error, Errno::EADDRNOTAVAIL))?;
                 return Ok(0);
             }
@@ -830,11 +875,19 @@ pub fn sys_setsockopt(
                 }
                 let membership = read_multicast_request(current, optval, optlen)?;
                 let (option, missing) = if optname == IP_ADD_MEMBERSHIP {
-                    (SetSocketOption::AddIpv4Membership(&membership), Errno::ENODEV)
+                    (
+                        SetSocketOption::AddIpv4Membership(&membership),
+                        Errno::ENODEV,
+                    )
                 } else {
-                    (SetSocketOption::DropIpv4Membership(&membership), Errno::EADDRNOTAVAIL)
+                    (
+                        SetSocketOption::DropIpv4Membership(&membership),
+                        Errno::EADDRNOTAVAIL,
+                    )
                 };
-                socket.set_option(option).map_err(|error| multicast_option_error(error, missing))?;
+                socket
+                    .set_option(option)
+                    .map_err(|error| multicast_option_error(error, missing))?;
                 return Ok(0);
             }
             _ => {}

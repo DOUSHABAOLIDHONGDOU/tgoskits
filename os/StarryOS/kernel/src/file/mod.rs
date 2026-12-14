@@ -968,6 +968,13 @@ pub fn release_locks_on_close(fd: FileDescriptor) {
     // all of which funnel through here. This is where an mq descriptor drops a
     // matching `mq_notify` registration (`mqueue_flush_file`).
     fd.inner.on_close(owner);
+    // Only the last file reference may initiate an orderly TCP close. The
+    // table write lock has already been released on all paths into this hook.
+    if Arc::strong_count(&fd.inner) == 1
+        && let Some(socket) = fd.inner.downcast_ref::<Socket>()
+    {
+        socket.linger_on_close();
+    }
     notify_close_write(&fd);
     if let Some(k) = key {
         crate::syscall::release_inode_posix_locks(owner, k);
