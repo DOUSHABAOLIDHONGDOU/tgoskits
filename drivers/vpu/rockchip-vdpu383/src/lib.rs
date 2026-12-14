@@ -12,6 +12,7 @@ use core::{
 
 use dma_api::{CoherentArray, DeviceDma};
 mod avc;
+mod warmup;
 
 const MAX_STREAM: usize = 64 * 1024 - 128;
 const AREA: usize = 1024 * 1024;
@@ -39,6 +40,7 @@ pub enum Error {
     Quarantined,
     Hardware(u32),
     Timeout(u32),
+    WarmupOutput,
 }
 
 /// Output dimensions and the latched link status for one completed frame.
@@ -71,7 +73,7 @@ impl Registers {
         self.write(0x100 + 4 * index, v);
     }
 
-    fn setup(&mut self, p: &avc::Picture<'_>, base: u32) {
+    fn clear(&mut self) {
         // Mask external IRQ lines and clear stale low status bits (upper write mask).
         self.write(0x48, 3 << 16);
         self.write(STATUS, 0x03ff << 16);
@@ -80,6 +82,10 @@ impl Registers {
                 self.reg(i, 0);
             }
         }
+    }
+
+    fn setup(&mut self, p: &avc::Picture<'_>, base: u32) {
+        self.clear();
         self.reg(8, 1);
         self.reg(10, 0x3ff);
         self.reg(13, CORE_CYCLES);
@@ -117,14 +123,20 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// Attach to an idle, powered VDPU383 with direct DMA.
+    /// Attach to a powered RK3576 VDPU383 and prime it before the first frame.
+    /// The monotonic nanosecond clock bounds the priming job. Reattach after
+    /// each power cycle. Failure to produce the expected probe luma is fatal.
     ///
     /// # Safety
     /// The caller must own the aligned, mapped 0x700-byte link and register
     /// window and keep it powered and exclusive for the whole lifetime. Both
     /// IOMMUs must be in bypass. No IRQ consumer may race the polling path.
     /// After a failed submission do not reattach without a full hardware reset.
-    pub unsafe fn new(link: NonNull<u8>, dma: DeviceDma) -> Result<Self, Error> {
+    pub unsafe fn new(
+        link: NonNull<u8>,
+        dma: DeviceDma,
+        clock: impl FnMut() -> u64,
+    ) -> Result<Self, Error> {
         let area = dma
             .coherent_array_zero_with_align::<u8>(AREA, 4096)
             .map_err(|_| Error::Allocation)?;
@@ -132,11 +144,13 @@ impl Decoder {
         if bus.checked_add(AREA as u32 - 1).is_none() || bus & 4095 != 0 {
             return Err(Error::Address);
         }
-        Ok(Self {
+        let mut decoder = Self {
             area: Some(area),
             bus,
             regs: Registers(link),
-        })
+        };
+        decoder.prime(clock)?;
+        Ok(decoder)
     }
 
     /// Decode one SPS/PPS/IDR group with four-byte start codes, returning
@@ -146,7 +160,7 @@ impl Decoder {
         &mut self,
         data: &'a [u8],
         out: &mut [u8],
-        mut clock: impl FnMut() -> u64,
+        clock: impl FnMut() -> u64,
     ) -> Result<(Frame, &'a [u8]), Error> {
         let (pic, tail) = avc::Picture::parse(data)?;
         let len = pic.width * pic.height * 3 / 2;
@@ -160,6 +174,21 @@ impl Decoder {
             buf[GLOBAL as usize..][..pic.params.len()].copy_from_slice(&pic.params);
         });
         self.regs.setup(&pic, self.bus);
+        let status = self.submit(clock)?;
+        let area = self.area.as_ref().ok_or(Error::Quarantined)?;
+        out[..len].copy_from_slice(&area.as_slice_cpu()[OUTPUT as usize..][..len]);
+        Ok((
+            Frame {
+                width: pic.width,
+                height: pic.height,
+                len,
+                status,
+            },
+            tail,
+        ))
+    }
+
+    fn submit(&mut self, mut clock: impl FnMut() -> u64) -> Result<u32, Error> {
         let pending = self.regs.read(STATUS);
         if pending & FLAGS != 0 {
             return Err(Error::Hardware(pending));
@@ -185,17 +214,7 @@ impl Decoder {
         };
         fence(Ordering::SeqCst);
         self.regs.write(STATUS, 0x03ff << 16);
-        let area = ManuallyDrop::into_inner(active);
-        out[..len].copy_from_slice(&area.as_slice_cpu()[OUTPUT as usize..][..len]);
-        self.area = Some(area);
-        Ok((
-            Frame {
-                width: pic.width,
-                height: pic.height,
-                len,
-                status,
-            },
-            tail,
-        ))
+        self.area = Some(ManuallyDrop::into_inner(active));
+        Ok(status)
     }
 }

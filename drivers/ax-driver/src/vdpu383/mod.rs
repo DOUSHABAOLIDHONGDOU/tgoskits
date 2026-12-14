@@ -65,11 +65,17 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         crate::binding_resolver::dma_coherency_from_fdt(&node),
         dma_api::DmaConstraints::new(u32::MAX as u64),
     ));
+    let setup = axklib::time::monotonic_nanos();
     // SAFETY: this opt-in probe is the only driver matching the idle RK3576
     // decoder. Both adjacent windows were checked above, the whole page is
     // mapped, and the clocks/domain remain enabled. No IRQ handler is installed.
-    let mut decoder = unsafe { Decoder::new(mmio, dma) }
-        .map_err(|e| OnProbeError::other(format!("VDPU383 DMA: {e:?}")))?;
+    let mut decoder =
+        unsafe { Decoder::new(mmio, dma, axklib::time::monotonic_nanos) }.map_err(|e| {
+            log::error!("VDPU383_FAIL stage=setup error={e:?}");
+            OnProbeError::other(format!("VDPU383 initialization: {e:?}"))
+        })?;
+    let init_ns = axklib::time::monotonic_nanos().saturating_sub(setup);
+    info!("VDPU383_WARMUP luma_ok=1 setup_ns={init_ns}");
     run_clip(&mut decoder)
 }
 
@@ -90,6 +96,9 @@ fn check_direct(base: NonNull<u8>) -> Result<(), OnProbeError> {
 
 fn run_clip(decoder: &mut Decoder) -> Result<(), OnProbeError> {
     let mut output = vec![0; CAPACITY];
+    // Keep console backpressure out of the interval between pictures.
+    #[cfg(feature = "vdpu383-capture")]
+    let mut captured = alloc::vec::Vec::new();
     let mut data = INPUT;
     let mut elapsed = 0u64;
     let mut count = 0usize;
@@ -126,9 +135,13 @@ fn run_clip(decoder: &mut Decoder) -> Result<(), OnProbeError> {
             frame.width, frame.height, frame.len, frame.status
         );
         #[cfg(feature = "vdpu383-capture")]
-        emit_pixels(count, &output[..frame.len]);
+        captured.push(output[..frame.len].to_vec());
         count += 1;
         data = tail;
+    }
+    #[cfg(feature = "vdpu383-capture")]
+    for (index, bytes) in captured.iter().enumerate() {
+        emit_pixels(index, bytes);
     }
     info!("VDPU383_DONE frames={count} format=NV12 busy_ns={elapsed}");
     Ok(())
@@ -149,5 +162,9 @@ fn emit_pixels(index: usize, bytes: &[u8]) {
         }
         let offset = n * CHUNK;
         info!("VDPU383_BYTES index={index} offset={offset} data={text}");
+        // Allow a USB-UART bridge to drain between short bursts.
+        if n % 4 == 3 {
+            axklib::time::busy_wait(core::time::Duration::from_millis(5));
+        }
     }
 }

@@ -77,6 +77,10 @@ def compare(clip, raw, software, hardware):
     require(not mismatches, f'pixel mismatch on frames {mismatches}')
     require('ARCEOS_PANIC_EMERGENCY' not in hardware, 'kernel panic in capture')
     require(valid, 'missing, out-of-order or invalid hardware thread CPU samples')
+    require(hardware.count('VDPU383_WARMUP') == 1 and
+            re.search(r'VDPU383_WARMUP luma_ok=1(?=\s|$)', hardware) and
+            hardware.index('VDPU383_WARMUP') < hardware.index('VDPU383_INPUT'),
+            'missing, bad or late priming job')
     print('PASS')
 
 

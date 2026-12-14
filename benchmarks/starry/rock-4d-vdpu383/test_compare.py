@@ -19,7 +19,7 @@ class LogChecks(unittest.TestCase):
         cls.sw = ("SW_DONE frames=12 format=NV12 width=320 height=192 "
                   "elapsed_ns=100 process_ns=95 rusage_ns=100\n"
                   f"{digest}  clip.h264\n{hashlib.sha256(cls.raw).hexdigest()}  sw.nv12\n")
-        cls.hw = f"VDPU383_INPUT sha256={digest}\n"
+        cls.hw = "VDPU383_WARMUP luma_ok=1\n" + f"VDPU383_INPUT sha256={digest}\n"
         for i in range(COUNT):
             sha = hashlib.sha256(cls.raw[i*SIZE:(i+1)*SIZE]).hexdigest()
             cls.sw += f"SW_HASH {i} {sha}  -\n"
@@ -39,7 +39,8 @@ class LogChecks(unittest.TestCase):
         self.run_compare(None, self.hw)
 
     def test_fail_closed(self):
-        for change in [("irq=0x1", "irq=0x3"), ("bytes=92160", "bytes=0"),
+        for change in [("VDPU383_WARMUP", "missing"), ("luma_ok=1", "luma_ok=0"),
+                       ("irq=0x1", "irq=0x3"), ("bytes=92160", "bytes=0"),
                        ("FRAME index=1 ", "FRAME index=2 "),
                        ("CPU index=1 ", "CPU index=2 "),
                        ("task_ns=7", "task_ns=11"), ("task_ns=7", "task_ns=0"),
@@ -48,7 +49,7 @@ class LogChecks(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.run_compare(self.raw, self.hw.replace(*change, 1))
         missing = "\n".join(line for line in self.hw.splitlines() if "VDPU383_CPU" not in line)
-        for hw in (missing, self.hw * 2, self.hw + "VDPU383_FAIL",
+        for hw in (missing, self.hw * 2, self.hw + "VDPU383_WARMUP luma_ok=1", self.hw + "VDPU383_FAIL",
                    self.hw + "ARCEOS_PANIC_EMERGENCY"):
             with self.assertRaises(ValueError):
                 self.run_compare(self.raw, hw)
