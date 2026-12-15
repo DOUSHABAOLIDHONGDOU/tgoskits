@@ -1257,7 +1257,7 @@ fn pipe_linux_io_semantics_hold_for_test() -> bool {
         && published_readiness_matches
 }
 
-pub(super) fn raise_pipe() {
+fn raise_pipe() {
     let curr = current_user_task();
     send_signal_to_process(
         curr.as_thread().proc_data.proc.pid_number(),

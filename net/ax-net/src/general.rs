@@ -20,7 +20,7 @@ use crate::{
     NetError, NetResult,
     config::{DeviceBinding, InterfaceId},
     get_service, interface_by_id,
-    options::{Configurable, GetSocketOption, Linger, SetSocketOption},
+    options::{Configurable, GetSocketOption, SetSocketOption},
 };
 
 const SO_PRIORITY_UNPRIVILEGED_MAX: i32 = 6;
@@ -36,8 +36,6 @@ const IP_PMTUDISC_MAX: u8 = 5;
 pub(crate) struct GeneralOptions {
     /// Whether the socket is non-blocking.
     nonblock: AtomicBool,
-    // Keep enabled and the remembered timeout in one indivisible snapshot.
-    linger: ax_sync::RawSpinLock<Linger>,
     /// Whether the socket should reuse the address.
     reuse_address: AtomicBool,
     /// Whether the socket should reuse the port (SO_REUSEPORT).
@@ -79,7 +77,6 @@ impl GeneralOptions {
     pub fn new(socket_type: i32, domain: i32, protocol: i32) -> Self {
         Self {
             nonblock: AtomicBool::new(false),
-            linger: ax_sync::RawSpinLock::new(Linger::default()),
             reuse_address: AtomicBool::new(false),
             reuse_port: AtomicBool::new(false),
 
@@ -98,15 +95,6 @@ impl GeneralOptions {
             domain,
             protocol,
         }
-    }
-
-    pub(crate) fn linger(&self) -> Linger {
-        *self.linger.lock()
-    }
-
-    pub(crate) fn inherit_linger(&self, listener: &Self) {
-        let value = listener.linger();
-        *self.linger.lock() = value;
     }
 
     /// Returns whether this socket is in non-blocking mode.
@@ -218,7 +206,6 @@ impl Configurable for GeneralOptions {
                 // TODO(mivik): actual logic
                 **error = 0;
             }
-            O::Linger(value) => **value = self.linger(),
             O::NonBlocking(nonblock) => {
                 **nonblock = self.nonblocking();
             }
@@ -273,13 +260,6 @@ impl Configurable for GeneralOptions {
         use SetSocketOption as O;
 
         match option {
-            O::Linger(value) => {
-                let mut saved = self.linger.lock();
-                saved.enabled = value.enabled;
-                if value.enabled {
-                    saved.seconds = value.seconds;
-                }
-            }
             O::NonBlocking(nonblock) => {
                 self.nonblock.store(*nonblock, Ordering::Relaxed);
             }

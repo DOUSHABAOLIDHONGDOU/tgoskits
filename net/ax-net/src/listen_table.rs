@@ -208,7 +208,11 @@ impl ListenTable {
                 }
                 socket.abort();
             }
-            crate::orphan::add_orphan(handle);
+            let now = smoltcp::time::Instant::from_micros_const(
+                (ax_hal::time::monotonic_time_nanos() / 1_000) as i64,
+            );
+            crate::orphan::add_orphan(handle, now);
+            crate::request_poll();
         }
     }
 

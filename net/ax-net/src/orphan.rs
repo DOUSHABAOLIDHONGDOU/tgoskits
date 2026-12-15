@@ -12,7 +12,7 @@
 //!   smoltcp handle into the orphan pool.
 //! - `reap_orphans()` runs from the poll path while `SocketSet` is already
 //!   locked.
-//! - Closed sockets are removed after pending resets are dispatched; TIME-WAIT and FIN states are kept
+//! - Closed sockets are removed immediately; TIME-WAIT and FIN states are kept
 //!   until smoltcp finishes or the maximum linger time expires.
 //!
 //! # Overflow Policy
@@ -81,10 +81,8 @@ const ORPHAN_TIMEWAIT_BUCKETS: usize = 128;
 
 /// Move a TCP socket to the orphan pool.
 ///
-/// Called after a connected socket or a listener's pending child loses its owner.
-pub(crate) fn add_orphan(handle: SocketHandle) {
-    let timestamp =
-        Instant::from_micros_const((ax_hal::time::monotonic_time_nanos() / 1_000) as i64);
+/// Called from TcpSocket::drop() after shutdown and endpoint cleanup.
+pub(crate) fn add_orphan(handle: SocketHandle, timestamp: Instant) {
     ORPHAN_SOCKETS.lock().push(OrphanSocket {
         handle,
         orphaned_at: timestamp,
@@ -98,7 +96,7 @@ pub(crate) fn add_orphan(handle: SocketHandle) {
 ///
 /// # Removal Conditions
 ///
-/// - **Closed**: after any pending RST is dispatched
+/// - **Closed**: immediate removal (connection fully closed)
 /// - **TimeWait**: removed after smoltcp timeout (~10s, max 60s)
 /// - **FinWait1/FinWait2/LastAck/Closing**: kept until smoltcp transitions to Closed (max 60s)
 /// - **Unexpected states** (Listen/SynSent/Established): force remove after 60s
@@ -118,14 +116,7 @@ pub(crate) fn reap_orphans(timestamp: Instant, sockets: &mut SocketSet<'_>) {
             let socket = sockets.get_mut::<tcp::Socket>(orphan.handle);
             let state = socket.state();
             let reason = match state {
-                // abort() leaves the tuple intact until dispatch emits the RST.
-                // This reaper runs before dispatch, including on loopback.
-                tcp::State::Closed if socket.remote_endpoint().is_none() => {
-                    Some(ReapReason::Closed)
-                }
-                tcp::State::Closed => orphan
-                    .linger_expired(timestamp)
-                    .then_some(ReapReason::Expired),
+                tcp::State::Closed => Some(ReapReason::Closed),
                 tcp::State::TimeWait => {
                     // TIME_WAIT should expire naturally (smoltcp default: 10s)
                     // But force cleanup after max linger to prevent leaks

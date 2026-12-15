@@ -5,7 +5,9 @@ cd /root/r4check
 work=$(mktemp -d)
 python3 -V
 which ros2
-ros2 daemon status
+timeout 20 ros2 daemon status >"$work/status"
+cat "$work/status"
+grep -q 'daemon is not running' "$work/status"
 python3 -u -c 'import rclpy
 rclpy.init()
 n = rclpy.create_node("rock4d_check")
@@ -35,11 +37,12 @@ until grep -q '^READY /rock4d_check' "$work/node.log"; do
 done
 cat "$work/node.log"
 echo "node pid=$pid"
-for round in 1 2; do
+for round in 1 2 3 4; do
     echo "round $round"
     echo "ros2 daemon start"
     timeout 25 ros2 daemon start
-    timeout 20 ros2 daemon status | tee "$work/status"
+    timeout 20 ros2 daemon status >"$work/status"
+    cat "$work/status"
     grep -q 'daemon is running' "$work/status"
     echo "ros2 node list"
     i=0
@@ -48,13 +51,17 @@ for round in 1 2; do
         cat "$work/nodes"
         grep -qx '/rock4d_check' "$work/nodes" && break
         i=$((i+1))
-        if [ "$i" -gt 4 ]; then ros2 daemon stop; exit 1; fi
+        if [ "$i" -gt 4 ]; then timeout 20 ros2 daemon stop; exit 1; fi
         sleep 1
     done
     kill -0 "$pid"
     echo "ros2 daemon stop"
-    timeout 20 ros2 daemon stop
-    timeout 20 ros2 daemon status | tee "$work/status"
+    status=0
+    timeout 20 ros2 daemon stop || status=$?
+    echo "stop_rc=$status"
+    [ "$status" = 0 ] || exit "$status"
+    timeout 20 ros2 daemon status >"$work/status"
+    cat "$work/status"
     grep -q 'daemon is not running' "$work/status"
 done
-echo R4_DAEMON_TWO_ROUNDS_PASSED
+echo R4_DAEMON_FOUR_ROUNDS_PASSED
