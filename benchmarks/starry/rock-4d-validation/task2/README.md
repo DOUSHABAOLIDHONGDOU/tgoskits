@@ -18,7 +18,7 @@
 
 ## 2. ROCK 4D 实板验证
 
-正式验收需要在 #41 合入后同步 `rk3576/integration`，记录实际构建内核的完整提交号，并在同一次启动中保留一份连续四轮的实板日志。**合入后的正式验证尚待执行。** 使用 `rev12` 临时组合内核的结果只能说明该组合的行为，不能替代正式复测。
+正式验收需要在 #41 合入后同步 `rk3576/integration`，记录实际构建内核的完整提交号，并在同一次启动中保留一份连续四轮的实板日志。**合入后的正式验证尚待执行。** `rev12.bin` 和 `live15.bin` 分别在合入前试启动，每份日志独立覆盖四轮。
 
 ### 2.1 板端采集
 
@@ -57,3 +57,18 @@ python3 -B verify.py --daemon daemon.log
 临时组合消除了此用例中的错误复位。Linux 同时返回的挂断位在板上没有出现，仍有事件位差异。用例要求可读且无错误，核对内容和最终 EOF，并单独检查未接收的连接复位以及两段应答完整性。
 
 同一次启动下，Python 3.10.4 运行[连续四轮日志](preview-daemon.txt)中的节点，PID 33。四次启动成功，四次均列出 `/rock4d_check`，停止均返回 0 并确认 daemon 未运行。在本目录执行 `python3 -B verify.py --daemon preview-daemon.txt` 可复核。待 #41 合并后仍需按 2.1 节重新采集。
+
+### 2.5 组合内核复测
+
+2026-12-15 在同一块 ROCK 4D 上用 `live15.bin` 再次试启动。TCP 修正来自 `b69a64f20`，`SO_LINGER` 采用 #41 的 `6b26e834b`。本地测试快照为 `bf69c9c04d816bcbca5acb6dece8cde38bb12788`，源码树为 `19a5302ef23d701827d9319345922b98763c6025`，还包含文件系统修正及 #9、#11、#43、#45 的候选代码。试启动时远端集成分支尚未合入 #41。
+
+[TCP 对照与启动记录](live15.txt)列出候选提交、构建参数、镜像和日志摘要。用 `cargo xtask starry build --preset rock-4d` 构建 AArch64 八核镜像，release 优化级别为 1，关闭 LTO。U-Boot 从 `mmc 1:3` 加载 12,619,776 字节，内存 CRC32 为 `5d031b11`，与构建产物一致。记录中的时间取各段串口内核消息的首尾时间，不作为用时统计。
+
+Linux 和默认内核沿用第 2.4 节的对照数据。此次 `fin2` 在回环地址上测得 `revents=0x1 SO_ERROR=0`，读出全部 4 字节后才收到 EOF。挂断位仍与 Linux 的 `0x2011` 有差异。监听队列中的未接收连接按预期复位，客户端完整读到分两段写入的应答。
+
+同一次启动下的[四轮日志](live15-daemon.txt)来自一次 `sh daemon-check.sh` 调用，保留从 Python 3.10.4 版本到 `CMD_DONE0` 的程序输出，剔除串口颜色控制和穿插的内核日志。ROS 2 Humble 使用 Fast DDS、本机回环和域 49。PID 69 的 `/rock4d_check` 在四轮中均可见，每次 `ros2 daemon stop` 均在 20 秒限时内返回 0，随后状态均为已停止。在本目录分别核对 TCP 对照和本次连续四轮记录。
+
+```sh
+python3 -B verify.py --tcp live15.txt
+python3 -B verify.py --daemon live15-daemon.txt
+```
